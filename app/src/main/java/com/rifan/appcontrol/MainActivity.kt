@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -96,45 +97,62 @@ fun AppControlScreen() {
     val adbClient = remember { AdbClient(crypto) }
     val repo = remember { AppRepository(context, adbClient) }
 
+    var lang by remember { mutableStateOf(repo.getLanguage()) }
+    val str = remember(lang) { stringsFor(lang) }
+
     var isConnected by remember { mutableStateOf(false) }
     var connectedEndpoint by remember { mutableStateOf("") }
     var isConnecting by remember { mutableStateOf(false) }
     var showAdbPanel by remember { mutableStateOf(true) }
     var portInput by remember { mutableStateOf("5555") }
-    var discoveredPorts by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var discoveredServices by remember { mutableStateOf<List<DiscoveredAdbService>>(emptyList()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
     var apps by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
+    var recycleBin by remember { mutableStateOf<List<DeletedAppRecord>>(repo.getRecycleBin()) }
     var isLoading by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
-    var filterTab by remember { mutableIntStateOf(0) } // 0=Semua, 1=Aktif, 2=Beku, 3=Favorit
+    var filterTab by remember { mutableIntStateOf(0) } // 0=All, 1=Active, 2=Frozen, 3=Fav
     var showSystem by remember { mutableStateOf(false) }
-    var sortBy by remember { mutableIntStateOf(0) } // 0=Nama, 1=Ukuran, 2=Update
+    var sortBy by remember { mutableIntStateOf(0) } // 0=Name, 1=Size, 2=Updated
 
     var multiSelectMode by remember { mutableStateOf(false) }
     var selectedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
     var activeDetailApp by remember { mutableStateOf<AppEntry?>(null) }
 
     var pendingUninstallApps by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
+    var skippedCriticalCount by remember { mutableIntStateOf(0) }
+    var keepDataOnUninstall by remember { mutableStateOf(false) }
+    var autoBackupBeforeUninstall by remember { mutableStateOf(true) }
     var batchProgressText by remember { mutableStateOf<String?>(null) }
-    var showRestoreDialog by remember { mutableStateOf(false) }
+
+    var showRecycleBinSheet by remember { mutableStateOf(false) }
     var restorePkgInput by remember { mutableStateOf("") }
 
     // Auto-discover Android 11+ Wireless Debugging local ports via mDNS
     DisposableEffect(Unit) {
-        val discovery = WirelessAdbDiscovery(context) { foundPort ->
+        val discovery = WirelessAdbDiscovery(context) { found ->
             scope.launch(Dispatchers.Main) {
-                if (!discoveredPorts.contains(foundPort)) {
-                    discoveredPorts = (listOf(foundPort) + discoveredPorts).distinct()
-                    if (portInput == "5555" && !isConnected) {
-                        portInput = foundPort.toString()
-                    }
+                if (discoveredServices.none { it.port == found.port && it.host == found.host }) {
+                    discoveredServices = (listOf(found) + discoveredServices).distinctBy { it.port }
                 }
             }
         }
         discovery.start()
         onDispose {
             discovery.stop()
+        }
+    }
+
+    // Silent auto-connect to local port 5555 on startup if already active
+    LaunchedEffect(Unit) {
+        val autoRes = adbClient.connect("127.0.0.1", 5555)
+        if (autoRes.isSuccess) {
+            isConnected = true
+            connectedEndpoint = "127.0.0.1:5555"
+            portInput = "5555"
+            statusMessage = str.statusAutoConnected5555
+            showAdbPanel = false
         }
     }
 
@@ -145,16 +163,16 @@ fun AppControlScreen() {
             scope.launch(Dispatchers.IO) {
                 val res = try {
                     val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?: throw IllegalStateException("File kosong")
+                        ?: throw IllegalStateException("Empty file")
                     crypto.importPemPrivateKey(text)
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
                 withContext(Dispatchers.Main) {
                     res.onSuccess {
-                        Toast.makeText(context, "Key ADB berhasil diimpor! Silakan klik Hubungkan.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, str.toastKeyImported, Toast.LENGTH_LONG).show()
                     }.onFailure { err ->
-                        Toast.makeText(context, err.message ?: "Gagal impor key", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, err.message ?: str.toastKeyImportFail, Toast.LENGTH_LONG).show()
                     }
                 }
             }
@@ -165,6 +183,7 @@ fun AppControlScreen() {
         scope.launch {
             isLoading = true
             apps = withContext(Dispatchers.IO) { repo.loadApps(includeSystem = showSystem) }
+            recycleBin = repo.getRecycleBin()
             activeDetailApp?.let { current ->
                 activeDetailApp = apps.find { it.packageName == current.packageName }
             }
@@ -198,19 +217,151 @@ fun AppControlScreen() {
 
     val disabledCount = remember(apps) { apps.count { !it.isEnabled } }
 
+    fun toggleLanguage() {
+        val next = if (lang == AppLang.ID) AppLang.EN else AppLang.ID
+        lang = next
+        repo.setLanguage(next)
+    }
+
     fun copyText(label: String, text: String) {
         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cb.setPrimaryClip(ClipData.newPlainText(label, text))
-        Toast.makeText(context, "$label disalin", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, str.toastCopied(label), Toast.LENGTH_SHORT).show()
     }
 
     fun requireAdbOrWarn(): Boolean {
         if (!isConnected) {
             showAdbPanel = true
-            Toast.makeText(context, "Hubungkan ADB terlebih dahulu di panel atas.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, str.toastConnectFirst, Toast.LENGTH_SHORT).show()
             return false
         }
         return true
+    }
+
+    fun openDeveloperSettings() {
+        val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+        try {
+            context.startActivity(devIntent)
+        } catch (_: Exception) {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    fun requestUninstall(targets: List<AppEntry>) {
+        val allowed = targets.filterNot { it.safetyLevel == SafetyLevel.CRITICAL }
+        val lockedCount = targets.size - allowed.size
+        if (allowed.isEmpty()) {
+            Toast.makeText(context, str.toastLockedCannotUninstall, Toast.LENGTH_LONG).show()
+            return
+        }
+        skippedCriticalCount = lockedCount
+        pendingUninstallApps = allowed
+    }
+
+    fun autoConnectAndEnable5555() {
+        if (isConnecting) return
+        scope.launch {
+            isConnecting = true
+            try {
+                if (isConnected && connectedEndpoint.endsWith(":5555")) {
+                    statusMessage = str.statusAlready5555
+                    showAdbPanel = false
+                    return@launch
+                }
+
+                if (!isConnected) {
+                    statusMessage = str.statusTrying5555
+                    val direct5555 = adbClient.connect("127.0.0.1", 5555)
+                    if (direct5555.isSuccess) {
+                        isConnected = true
+                        connectedEndpoint = "127.0.0.1:5555"
+                        portInput = "5555"
+                        statusMessage = str.statusConnectedPort(5555)
+                        showAdbPanel = false
+                        Toast.makeText(context, str.toastAdbConnected, Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+
+                    val candidates = buildList {
+                        addAll(discoveredServices)
+                        val manualPort = portInput.toIntOrNull()
+                        if (manualPort != null && manualPort in 1..65535 && manualPort != 5555) {
+                            if (none { it.port == manualPort }) {
+                                add(DiscoveredAdbService("127.0.0.1", manualPort))
+                            }
+                        }
+                    }
+
+                    if (candidates.isEmpty()) {
+                        statusMessage = str.statusNoWirelessDetected
+                        return@launch
+                    }
+
+                    var wirelessConnected = false
+                    var lastErr = ""
+                    for (svc in candidates) {
+                        statusMessage = str.statusConnectingWireless(svc.port)
+                        val tryLocal = adbClient.connect("127.0.0.1", svc.port)
+                        if (tryLocal.isSuccess) {
+                            wirelessConnected = true
+                            break
+                        }
+                        lastErr = tryLocal.exceptionOrNull()?.message ?: ""
+                        if (svc.host != "127.0.0.1") {
+                            val tryHost = adbClient.connect(svc.host, svc.port)
+                            if (tryHost.isSuccess) {
+                                wirelessConnected = true
+                                break
+                            }
+                            lastErr = tryHost.exceptionOrNull()?.message ?: lastErr
+                        }
+                    }
+
+                    if (!wirelessConnected) {
+                        isConnected = false
+                        statusMessage = lastErr.ifBlank { str.statusWirelessFail }
+                        return@launch
+                    }
+                }
+
+                statusMessage = str.statusEnabling5555
+                val tcpRes = adbClient.enableTcpIp(5555)
+                if (tcpRes.isFailure) {
+                    isConnected = false
+                    statusMessage = tcpRes.exceptionOrNull()?.message ?: "tcpip 5555 failed"
+                    return@launch
+                }
+
+                statusMessage = str.statusWaiting5555
+                delay(1500)
+                var finalOk = false
+                var finalErr = ""
+                for (attempt in 1..4) {
+                    statusMessage = str.statusReconnecting5555(attempt)
+                    val conn5555 = adbClient.connect("127.0.0.1", 5555)
+                    if (conn5555.isSuccess) {
+                        finalOk = true
+                        break
+                    }
+                    finalErr = conn5555.exceptionOrNull()?.message ?: ""
+                    delay(900)
+                }
+
+                if (finalOk) {
+                    isConnected = true
+                    connectedEndpoint = "127.0.0.1:5555"
+                    portInput = "5555"
+                    statusMessage = str.status5555Active
+                    showAdbPanel = false
+                    Toast.makeText(context, str.toastAuto5555Success, Toast.LENGTH_LONG).show()
+                } else {
+                    isConnected = false
+                    statusMessage = finalErr.ifBlank { str.status5555ReconnectFail }
+                }
+            } finally {
+                isConnecting = false
+            }
+        }
     }
 
     fun runBatchAction(targets: List<AppEntry>, actionName: String, action: suspend (AppEntry) -> Result<String>) {
@@ -226,7 +377,7 @@ fun AppControlScreen() {
                     ok++
                 } else {
                     fail++
-                    lastError = res.exceptionOrNull()?.message ?: "Gagal"
+                    lastError = res.exceptionOrNull()?.message ?: "Error"
                 }
             }
             batchProgressText = null
@@ -235,9 +386,9 @@ fun AppControlScreen() {
             isConnected = adbClient.isConnected
             reloadApps()
             val summary = if (fail == 0) {
-                "$actionName selesai: $ok aplikasi berhasil."
+                str.toastBatchOk(actionName, ok)
             } else {
-                "$actionName: $ok berhasil, $fail gagal ($lastError)"
+                str.toastBatchPartial(actionName, ok, fail, lastError)
             }
             Toast.makeText(context, summary, Toast.LENGTH_LONG).show()
         }
@@ -262,14 +413,14 @@ fun AppControlScreen() {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "${picked.size} dipilih",
+                            text = str.selectedCount(picked.size),
                             color = Emerald,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "Pilih Semua",
+                                text = str.selectAll,
                                 color = TextPrimary,
                                 fontSize = 12.sp,
                                 modifier = Modifier
@@ -279,7 +430,7 @@ fun AppControlScreen() {
                                     .padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                             Text(
-                                text = "Batal",
+                                text = str.cancel,
                                 color = TextMuted,
                                 fontSize = 12.sp,
                                 modifier = Modifier
@@ -299,37 +450,37 @@ fun AppControlScreen() {
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         BatchActionButton(
-                            label = "Disable",
+                            label = str.batchDisable,
                             color = IceBlue,
                             bg = IceBlueDim,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (requireAdbOrWarn()) runBatchAction(picked, "Disable") { repo.disableApp(it.packageName) }
+                            if (requireAdbOrWarn()) runBatchAction(picked, str.actDisable) { repo.disableApp(it.packageName) }
                         }
                         BatchActionButton(
-                            label = "Enable",
+                            label = str.batchEnable,
                             color = Emerald,
                             bg = EmeraldDim,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (requireAdbOrWarn()) runBatchAction(picked, "Enable") { repo.enableApp(it.packageName) }
+                            if (requireAdbOrWarn()) runBatchAction(picked, str.actEnable) { repo.enableApp(it.packageName) }
                         }
                         BatchActionButton(
-                            label = "Backup",
+                            label = str.batchBackup,
                             color = Amber,
                             bg = AmberDim,
                             modifier = Modifier.weight(1f)
                         ) {
-                            runBatchAction(picked, "Backup APK") { ApkBackupManager.backupApp(context, it) }
+                            runBatchAction(picked, str.actBackup) { ApkBackupManager.backupApp(context, it) }
                         }
                         BatchActionButton(
-                            label = "Uninstall",
+                            label = str.batchUninstall,
                             color = DangerRed,
                             bg = DangerDim,
                             modifier = Modifier.weight(1f)
                         ) {
                             if (requireAdbOrWarn() && picked.isNotEmpty()) {
-                                pendingUninstallApps = picked
+                                requestUninstall(picked)
                             }
                         }
                     }
@@ -344,60 +495,125 @@ fun AppControlScreen() {
                 .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            // Header
+            // Compact 2-Row Header (Zero Horizontal Squeeze)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
-                    Text(
-                        text = "AppControl Free",
-                        color = TextPrimary,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "${apps.size} app • $disabledCount beku • 100% tanpa PRO",
-                        color = TextMuted,
-                        fontSize = 11.sp
-                    )
-                }
+                Text(
+                    text = "AppControl Free",
+                    color = TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(
+                    // Dual-Language Toggle Pill (ID / EN)
+                    Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (isConnected) EmeraldDim else DangerDim)
-                            .border(
-                                1.dp,
-                                if (isConnected) Emerald.copy(alpha = 0.5f) else DangerRed.copy(alpha = 0.5f),
-                                RoundedCornerShape(999.dp)
-                            )
-                            .clickable { showAdbPanel = !showAdbPanel }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CardDark)
+                            .border(1.dp, BorderDark, RoundedCornerShape(8.dp))
+                            .clickable { toggleLanguage() }
+                            .padding(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = if (isConnected) "ADB :${connectedEndpoint.substringAfter(":")}" else "Hubungkan ADB",
-                            color = if (isConnected) Emerald else Color(0xFFFCA5A5),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        listOf(AppLang.ID, AppLang.EN).forEach { opt ->
+                            val active = lang == opt
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (active) EmeraldDim else Color.Transparent)
+                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = opt.code,
+                                    color = if (active) Emerald else TextMuted,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     }
 
-                    IconButton(
-                        onClick = { showRestoreDialog = true },
-                        modifier = Modifier.size(32.dp)
+                    // Recycle Bin Button with Live Count Badge
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (recycleBin.isNotEmpty()) AmberDim else CardDark)
+                            .border(1.dp, if (recycleBin.isNotEmpty()) Amber.copy(alpha = 0.6f) else BorderDark, RoundedCornerShape(8.dp))
+                            .clickable {
+                                recycleBin = repo.getRecycleBin()
+                                showRecycleBinSheet = true
+                            }
+                            .padding(horizontal = 7.dp, vertical = 5.dp)
                     ) {
-                        Icon(Icons.Rounded.Restore, contentDescription = "Restore System App", tint = TextMuted, modifier = Modifier.size(20.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Icon(
+                                Icons.Rounded.RestoreFromTrash,
+                                contentDescription = str.recycleBinTitle,
+                                tint = if (recycleBin.isNotEmpty()) Amber else TextMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            if (recycleBin.isNotEmpty()) {
+                                Text(
+                                    text = recycleBin.size.toString(),
+                                    color = Amber,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     }
 
                     IconButton(
                         onClick = { reloadApps() },
-                        modifier = Modifier.size(32.dp)
+                        modifier = Modifier.size(30.dp)
                     ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = TextMuted, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = TextMuted, modifier = Modifier.size(19.dp))
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // Subtitle + ADB Status Pill Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = str.appSubtitle(apps.size, disabledCount),
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (isConnected) EmeraldDim else DangerDim)
+                        .border(
+                            1.dp,
+                            if (isConnected) Emerald.copy(alpha = 0.5f) else DangerRed.copy(alpha = 0.5f),
+                            RoundedCornerShape(999.dp)
+                        )
+                        .clickable { showAdbPanel = !showAdbPanel }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = if (isConnected) "ADB :${connectedEndpoint.substringAfter(":")}" else str.connectAdbPill,
+                        color = if (isConnected) Emerald else Color(0xFFFCA5A5),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
 
@@ -418,14 +634,14 @@ fun AppControlScreen() {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Koneksi Local ADB (Tanpa Root & Tanpa Shizuku)",
+                            text = str.adbPanelTitle,
                             color = TextPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Icon(
                             imageVector = Icons.Rounded.ExpandLess,
-                            contentDescription = "Tutup",
+                            contentDescription = str.close,
                             tint = TextMuted,
                             modifier = Modifier
                                 .size(20.dp)
@@ -433,7 +649,34 @@ fun AppControlScreen() {
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Primary 1-Click Auto Connect + Enable TCP 5555 Button
+                    Button(
+                        onClick = { autoConnectAndEnable5555() },
+                        enabled = !isConnecting,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Emerald,
+                            contentColor = Color(0xFF04110B)
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(vertical = 11.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isConnecting) str.autoConnectingBtn else str.autoConnectBtn,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -445,7 +688,7 @@ fun AppControlScreen() {
                             onValueChange = { portInput = it.filter { ch -> ch.isDigit() }.take(5) },
                             modifier = Modifier.weight(1f),
                             singleLine = true,
-                            label = { Text("Port (5555 / Wireless)", fontSize = 11.sp) },
+                            label = { Text(str.portLabel, fontSize = 11.sp) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             shape = RoundedCornerShape(10.dp),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -467,24 +710,24 @@ fun AppControlScreen() {
                                         adbClient.disconnect()
                                         isConnected = false
                                         connectedEndpoint = ""
-                                        statusMessage = "Koneksi ADB diputus."
+                                        statusMessage = str.statusDisconnected
                                     }
                                 } else {
                                     val port = portInput.toIntOrNull()
                                     if (port == null || port !in 1..65535) {
-                                        Toast.makeText(context, "Nomor port tidak valid", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, str.toastInvalidPort, Toast.LENGTH_SHORT).show()
                                     } else {
                                         scope.launch {
                                             isConnecting = true
-                                            statusMessage = "Menghubungkan ke 127.0.0.1:$port..."
+                                            statusMessage = str.statusConnectingPort(port)
                                             val res = adbClient.connect("127.0.0.1", port)
                                             isConnecting = false
                                             res.onSuccess {
                                                 isConnected = true
                                                 connectedEndpoint = "127.0.0.1:$port"
-                                                statusMessage = "Terhubung ke 127.0.0.1:$port"
+                                                statusMessage = str.statusConnectedPort(port)
                                                 showAdbPanel = false
-                                                Toast.makeText(context, "ADB Terhubung!", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, str.toastAdbConnected, Toast.LENGTH_SHORT).show()
                                             }.onFailure { err ->
                                                 isConnected = false
                                                 statusMessage = err.message
@@ -504,8 +747,8 @@ fun AppControlScreen() {
                             Text(
                                 text = when {
                                     isConnecting -> "..."
-                                    isConnected -> "Putus"
-                                    else -> "Connect"
+                                    isConnected -> str.disconnectBtn
+                                    else -> str.connectBtn
                                 },
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -513,14 +756,13 @@ fun AppControlScreen() {
                         }
                     }
 
-                    // Auto-discovered mDNS ports + quick 5555 preset
                     Spacer(modifier = Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val quickPorts = (discoveredPorts + 5555).distinct().take(4)
+                        val quickPorts = (discoveredServices.map { it.port } + 5555).distinct().take(4)
                         Text("Port:", color = TextMuted, fontSize = 11.sp)
                         quickPorts.forEach { p ->
                             Box(
@@ -559,7 +801,7 @@ fun AppControlScreen() {
                                 .padding(horizontal = 8.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("Import adbkey Termux", color = Emerald, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            Text(str.importKeyBtn, color = Emerald, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Box(
                             modifier = Modifier
@@ -567,16 +809,11 @@ fun AppControlScreen() {
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(BgDark)
                                 .border(1.dp, BorderDark, RoundedCornerShape(8.dp))
-                                .clickable {
-                                    copyText(
-                                        "Perintah Termux",
-                                        "cp ~/.android/adbkey ~/storage/downloads/adbkey.pem"
-                                    )
-                                }
+                                .clickable { openDeveloperSettings() }
                                 .padding(horizontal = 8.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("Salin Cmd Copy Key", color = TextMuted, fontSize = 11.sp)
+                            Text(str.openDevOptionsBtn, color = IceBlue, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
 
@@ -591,7 +828,7 @@ fun AppControlScreen() {
                     } else {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Tips: Backup APK langsung jalan tanpa ADB. Untuk Disable/Uninstall, import adbkey Termux sekali agar Wireless Debugging langsung konek, atau pakai port 5555.",
+                            text = str.adbTips,
                             color = TextMuted,
                             fontSize = 10.sp,
                             lineHeight = 14.sp
@@ -608,7 +845,7 @@ fun AppControlScreen() {
                 onValueChange = { searchQuery = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                placeholder = { Text("Cari nama aplikasi atau package...", color = TextMuted, fontSize = 13.sp) },
+                placeholder = { Text(str.searchPlaceholder, color = TextMuted, fontSize = 13.sp) },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = TextMuted) },
                 trailingIcon = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -646,14 +883,14 @@ fun AppControlScreen() {
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Filter Tabs + System Toggle + Sort
+            // Filter Tabs + Sort + System Toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    listOf("Semua", "Aktif", "Beku", "Fav").forEachIndexed { idx, label ->
+                    listOf(str.tabAll, str.tabActive, str.tabFrozen, str.tabFav).forEachIndexed { idx, label ->
                         val selected = filterTab == idx
                         Box(
                             modifier = Modifier
@@ -675,9 +912,9 @@ fun AppControlScreen() {
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     val sortLabel = when (sortBy) {
-                        1 -> "MB"
-                        2 -> "Baru"
-                        else -> "A-Z"
+                        1 -> str.sortSize
+                        2 -> str.sortUpdated
+                        else -> str.sortName
                     }
                     Box(
                         modifier = Modifier
@@ -700,7 +937,7 @@ fun AppControlScreen() {
                             .padding(horizontal = 7.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = "Sistem",
+                            text = str.systemChip,
                             color = if (showSystem) Amber else TextMuted,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium
@@ -726,6 +963,7 @@ fun AppControlScreen() {
                         val isSelected = selectedPackages.contains(app.packageName)
                         AppListCard(
                             app = app,
+                            str = str,
                             multiSelectMode = multiSelectMode,
                             isSelected = isSelected,
                             onClick = {
@@ -752,8 +990,9 @@ fun AppControlScreen() {
         }
     }
 
-    // Bottom Detail & Action Sheet (ADB AppControl Style — All Features Unlocked)
+    // Bottom Detail & Action Sheet
     activeDetailApp?.let { app ->
+        val isLocked = app.safetyLevel == SafetyLevel.CRITICAL
         ModalBottomSheet(
             onDismissRequest = { activeDetailApp = null },
             containerColor = CardDark,
@@ -766,7 +1005,6 @@ fun AppControlScreen() {
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 28.dp)
             ) {
-                // App Header Bar
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -813,27 +1051,33 @@ fun AppControlScreen() {
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Badges & Meta Row (User/System, Enabled/Disabled, Version, Updated, UID, Size)
+                // Status + Safety Badges
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     MetaBadge(
-                        text = if (app.isSystem) "System" else "User",
+                        text = if (app.isSystem) str.badgeSystem else str.badgeUser,
                         color = if (app.isSystem) Amber else TextMuted,
                         bg = if (app.isSystem) AmberDim else BgDark
                     )
                     MetaBadge(
-                        text = if (app.isEnabled) "Enabled" else "Disabled",
+                        text = if (app.isEnabled) str.badgeEnabled else str.badgeDisabled,
                         color = if (app.isEnabled) Emerald else IceBlue,
                         bg = if (app.isEnabled) EmeraldDim else IceBlueDim
                     )
+                    when (app.safetyLevel) {
+                        SafetyLevel.CRITICAL -> MetaBadge(str.badgeCriticalLock, DangerRed, DangerDim)
+                        SafetyLevel.SAFE -> MetaBadge(str.safeTag, Emerald, EmeraldDim)
+                        SafetyLevel.CAUTION -> MetaBadge(str.cautionTag, Amber, AmberDim)
+                        SafetyLevel.USER -> Unit
+                    }
                     if (app.isNetworkBlocked) {
-                        MetaBadge(text = "Net Blocked", color = DangerRed, bg = DangerDim)
+                        MetaBadge(str.badgeNetBlocked, DangerRed, DangerDim)
                     }
                     if (app.isSplitApk) {
-                        MetaBadge(text = "Split APK", color = TextMuted, bg = BgDark)
+                        MetaBadge(str.badgeSplitApk, TextMuted, BgDark)
                     }
                 }
 
@@ -861,14 +1105,13 @@ fun AppControlScreen() {
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Quick Top Row (Favorite | Copy Package | Launch)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     QuickIconButton(
                         icon = if (app.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                        label = "Favorite",
+                        label = str.quickFavorite,
                         tint = if (app.isFavorite) Amber else TextPrimary,
                         modifier = Modifier.weight(1f)
                     ) {
@@ -878,7 +1121,7 @@ fun AppControlScreen() {
                     }
                     QuickIconButton(
                         icon = Icons.Rounded.ContentCopy,
-                        label = "Copy pkg",
+                        label = str.quickCopyPkg,
                         tint = TextPrimary,
                         modifier = Modifier.weight(1f)
                     ) {
@@ -886,7 +1129,7 @@ fun AppControlScreen() {
                     }
                     QuickIconButton(
                         icon = Icons.Rounded.PlayArrow,
-                        label = "Launch",
+                        label = str.quickLaunch,
                         tint = Emerald,
                         modifier = Modifier.weight(1f)
                     ) {
@@ -895,7 +1138,7 @@ fun AppControlScreen() {
                             activeDetailApp = null
                             context.startActivity(launchIntent)
                         } else {
-                            Toast.makeText(context, "Tidak ada UI launcher", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, str.toastNoLauncher, Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
@@ -904,10 +1147,9 @@ fun AppControlScreen() {
                 HorizontalDivider(color = BorderDark)
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Action Items (All Unlocked!)
                 SheetActionRow(
                     icon = Icons.Rounded.Checklist,
-                    label = "Select multiple (Batch gratis)",
+                    label = str.actionSelectMultiple,
                     tint = Emerald
                 ) {
                     activeDetailApp = null
@@ -917,48 +1159,51 @@ fun AppControlScreen() {
 
                 SheetActionRow(
                     icon = Icons.Rounded.CheckCircleOutline,
-                    label = "Enable",
+                    label = str.actionEnable,
                     tint = Emerald,
                     enabled = !app.isEnabled
                 ) {
                     if (requireAdbOrWarn()) {
                         activeDetailApp = null
-                        runBatchAction(listOf(app), "Enable") { repo.enableApp(it.packageName) }
+                        runBatchAction(listOf(app), str.actEnable) { repo.enableApp(it.packageName) }
                     }
                 }
 
                 SheetActionRow(
                     icon = Icons.Rounded.AcUnit,
-                    label = "Disable (Bekukan)",
+                    label = str.actionDisable,
                     tint = IceBlue,
                     enabled = app.isEnabled
                 ) {
                     if (requireAdbOrWarn()) {
                         activeDetailApp = null
-                        runBatchAction(listOf(app), "Disable") { repo.disableApp(it.packageName) }
+                        runBatchAction(listOf(app), str.actDisable) { repo.disableApp(it.packageName) }
                     }
                 }
 
                 SheetActionRow(
-                    icon = Icons.Rounded.DeleteOutline,
-                    label = "Uninstall",
-                    tint = DangerRed
+                    icon = if (isLocked) Icons.Rounded.Lock else Icons.Rounded.DeleteOutline,
+                    label = if (isLocked) str.actionUninstallLocked else str.actionUninstall,
+                    tint = if (isLocked) TextMuted else DangerRed,
+                    enabled = !isLocked
                 ) {
-                    if (requireAdbOrWarn()) {
+                    if (isLocked) {
+                        Toast.makeText(context, str.toastLockedCannotUninstall, Toast.LENGTH_LONG).show()
+                    } else if (requireAdbOrWarn()) {
                         activeDetailApp = null
-                        pendingUninstallApps = listOf(app)
+                        requestUninstall(listOf(app))
                     }
                 }
 
                 SheetActionRow(
                     icon = Icons.Rounded.WifiOff,
-                    label = if (app.isNetworkBlocked) "Unblock network (Pulihkan)" else "Block network (Batasi latar)",
+                    label = if (app.isNetworkBlocked) str.actionUnblockNet else str.actionBlockNet,
                     tint = Amber
                 ) {
                     if (requireAdbOrWarn()) {
                         val targetBlock = !app.isNetworkBlocked
                         activeDetailApp = null
-                        runBatchAction(listOf(app), if (targetBlock) "Block Network" else "Unblock Network") {
+                        runBatchAction(listOf(app), if (targetBlock) str.actBlockNet else str.actUnblockNet) {
                             repo.setNetworkBlocked(it.packageName, it.uid, targetBlock)
                         }
                     }
@@ -966,36 +1211,36 @@ fun AppControlScreen() {
 
                 SheetActionRow(
                     icon = Icons.Rounded.Download,
-                    label = if (app.isSplitApk) "Save APK (.apks Split Backup)" else "Save APK",
+                    label = if (app.isSplitApk) str.actionSaveSplitApk else str.actionSaveApk,
                     tint = Emerald
                 ) {
                     activeDetailApp = null
-                    runBatchAction(listOf(app), "Backup APK") { ApkBackupManager.backupApp(context, it) }
+                    runBatchAction(listOf(app), str.actBackup) { ApkBackupManager.backupApp(context, it) }
                 }
 
                 SheetActionRow(
                     icon = Icons.Rounded.StopCircle,
-                    label = "Force Stop",
+                    label = str.actionForceStop,
                     tint = TextMuted
                 ) {
                     if (requireAdbOrWarn()) {
                         activeDetailApp = null
-                        runBatchAction(listOf(app), "Force Stop") { repo.forceStop(it.packageName) }
+                        runBatchAction(listOf(app), str.actForceStop) { repo.forceStop(it.packageName) }
                     }
                 }
             }
         }
     }
 
-    // Uninstall Confirmation Dialog
+    // Safe Uninstall Confirmation Dialog (Anti-Bootloop + Keep Data -k + Auto Backup)
     if (pendingUninstallApps.isNotEmpty()) {
-        val hasSystem = pendingUninstallApps.any { it.isSystem }
+        val hasCautionSystem = pendingUninstallApps.any { it.safetyLevel == SafetyLevel.CAUTION }
         AlertDialog(
             onDismissRequest = { pendingUninstallApps = emptyList() },
             containerColor = CardDark,
             title = {
                 Text(
-                    text = "Konfirmasi Uninstall (${pendingUninstallApps.size} app)",
+                    text = str.uninstallTitle(pendingUninstallApps.size),
                     color = TextPrimary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
@@ -1005,18 +1250,59 @@ fun AppControlScreen() {
                 Column {
                     Text(
                         text = pendingUninstallApps.take(6).joinToString("\n") { "• ${it.label} (${it.packageName})" } +
-                            if (pendingUninstallApps.size > 6) "\n• dan ${pendingUninstallApps.size - 6} lainnya..." else "",
+                            if (pendingUninstallApps.size > 6) "\n${str.uninstallMore(pendingUninstallApps.size - 6)}" else "",
                         color = TextMuted,
                         fontSize = 12.sp
                     )
-                    if (hasSystem) {
-                        Spacer(modifier = Modifier.height(8.dp))
+                    if (skippedCriticalCount > 0) {
+                        Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "PERINGATAN: Ada aplikasi SISTEM yang dipilih. Menghapus paket inti sistem bisa menyebabkan bootloop. Pastikan paket aman dihapus.",
-                            color = DangerRed,
-                            fontSize = 12.sp,
+                            text = str.uninstallLockedSkipped(skippedCriticalCount),
+                            color = Emerald,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
                         )
+                    }
+                    if (hasCautionSystem) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = str.uninstallSystemWarning,
+                            color = Amber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { autoBackupBeforeUninstall = !autoBackupBeforeUninstall }
+                    ) {
+                        Checkbox(
+                            checked = autoBackupBeforeUninstall,
+                            onCheckedChange = { autoBackupBeforeUninstall = it },
+                            colors = CheckboxDefaults.colors(checkedColor = Emerald, uncheckedColor = TextMuted),
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(str.autoBackupBeforeUninstallLabel, color = TextPrimary, fontSize = 12.sp)
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { keepDataOnUninstall = !keepDataOnUninstall }
+                    ) {
+                        Checkbox(
+                            checked = keepDataOnUninstall,
+                            onCheckedChange = { keepDataOnUninstall = it },
+                            colors = CheckboxDefaults.colors(checkedColor = IceBlue, uncheckedColor = TextMuted),
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(str.keepAppDataLabel, color = TextPrimary, fontSize = 12.sp)
                     }
                 }
             },
@@ -1024,80 +1310,209 @@ fun AppControlScreen() {
                 Button(
                     onClick = {
                         val targets = pendingUninstallApps
+                        val doBackup = autoBackupBeforeUninstall
+                        val doKeepData = keepDataOnUninstall
                         pendingUninstallApps = emptyList()
-                        runBatchAction(targets, "Uninstall") { repo.uninstallApp(it.packageName) }
+                        runBatchAction(targets, str.actUninstall) { target ->
+                            if (doBackup) {
+                                ApkBackupManager.backupApp(context, target)
+                            }
+                            repo.uninstallApp(target, keepData = doKeepData)
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
                 ) {
-                    Text("Uninstall", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text(str.confirmUninstallBtn, color = Color.White, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingUninstallApps = emptyList() }) {
-                    Text("Batal", color = TextMuted)
+                    Text(str.cancel, color = TextMuted)
                 }
             }
         )
     }
 
-    // Restore Uninstalled System App Dialog
-    if (showRestoreDialog) {
-        AlertDialog(
-            onDismissRequest = { showRestoreDialog = false },
+    // Recycle Bin & 1-Click Restore Sheet
+    if (showRecycleBinSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showRecycleBinSheet = false },
             containerColor = CardDark,
-            title = { Text("Restore System App", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column {
+            dragHandle = { BottomSheetDefaults.DragHandle(color = BorderDark) }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 28.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Text(
-                        text = "Kembalikan aplikasi sistem yang sempat di-uninstall lewat ADB (cmd package install-existing):",
-                        color = TextMuted,
-                        fontSize = 12.sp
+                        text = str.recycleBinTitle,
+                        color = TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    if (recycleBin.isNotEmpty()) {
+                        Text(
+                            text = str.clearHistoryBtn,
+                            color = DangerRed,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(DangerDim)
+                                .clickable {
+                                    repo.clearRecycleBin()
+                                    recycleBin = emptyList()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(str.recycleBinSubtitle, color = TextMuted, fontSize = 11.sp)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Manual restore input row
+                Text(str.manualRestoreLabel, color = TextMuted, fontSize = 11.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedTextField(
                         value = restorePkgInput,
                         onValueChange = { restorePkgInput = it.trim() },
+                        modifier = Modifier.weight(1f),
                         singleLine = true,
-                        placeholder = { Text("com.nama.package", fontSize = 12.sp) },
+                        placeholder = { Text(str.manualRestorePlaceholder, fontSize = 12.sp, color = TextMuted) },
+                        shape = RoundedCornerShape(10.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = Emerald,
                             unfocusedBorderColor = BorderDark,
+                            focusedContainerColor = BgDark,
+                            unfocusedContainerColor = BgDark,
                             focusedTextColor = TextPrimary,
                             unfocusedTextColor = TextPrimary
                         )
                     )
+                    Button(
+                        onClick = {
+                            val pkg = restorePkgInput.trim()
+                            if (pkg.isNotEmpty() && requireAdbOrWarn()) {
+                                scope.launch {
+                                    batchProgressText = str.restoringProgress(pkg)
+                                    val res = repo.reinstallExisting(pkg)
+                                    batchProgressText = null
+                                    restorePkgInput = ""
+                                    reloadApps()
+                                    Toast.makeText(
+                                        context,
+                                        res.getOrElse { it.message ?: "Restore failed" },
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = Color(0xFF04110B)),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(str.restoreBtn, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val pkg = restorePkgInput.trim()
-                        if (pkg.isNotEmpty() && requireAdbOrWarn()) {
-                            showRestoreDialog = false
-                            scope.launch {
-                                batchProgressText = "Memulihkan $pkg..."
-                                val res = repo.reinstallExisting(pkg)
-                                batchProgressText = null
-                                reloadApps()
-                                Toast.makeText(
-                                    context,
-                                    res.getOrElse { it.message ?: "Gagal restore" },
-                                    Toast.LENGTH_LONG
-                                ).show()
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = BorderDark)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (recycleBin.isEmpty()) {
+                    Text(
+                        text = str.recycleBinEmpty,
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 16.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        items(recycleBin, key = { it.packageName }) { rec ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(BgDark)
+                                    .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        Text(
+                                            text = rec.label.ifBlank { rec.packageName },
+                                            color = TextPrimary,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        MetaBadge(
+                                            text = if (rec.isSystem) str.badgeSystem else str.badgeUser,
+                                            color = if (rec.isSystem) Amber else TextMuted,
+                                            bg = if (rec.isSystem) AmberDim else CardDark
+                                        )
+                                    }
+                                    Text(
+                                        text = "${rec.packageName} • ${rec.formattedDate()}",
+                                        color = TextMuted,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(EmeraldDim)
+                                        .border(1.dp, Emerald.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            if (!rec.isSystem) {
+                                                Toast.makeText(context, str.toastUserAppRestoreHint, Toast.LENGTH_LONG).show()
+                                            } else if (requireAdbOrWarn()) {
+                                                scope.launch {
+                                                    batchProgressText = str.restoringProgress(rec.label)
+                                                    val res = repo.reinstallExisting(rec.packageName)
+                                                    batchProgressText = null
+                                                    reloadApps()
+                                                    Toast.makeText(
+                                                        context,
+                                                        res.getOrElse { it.message ?: "Restore failed" },
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(str.restoreBtn, color = Emerald, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Emerald)
-                ) {
-                    Text("Restore", color = Color(0xFF04110B), fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRestoreDialog = false }) {
-                    Text("Tutup", color = TextMuted)
+                    }
                 }
             }
-        )
+        }
     }
 
     // Batch Progress Overlay Dialog
@@ -1121,12 +1536,14 @@ fun AppControlScreen() {
 @Composable
 private fun AppListCard(
     app: AppEntry,
+    str: AppStrings,
     multiSelectMode: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val edgeColor = when {
+        app.safetyLevel == SafetyLevel.CRITICAL -> DangerRed
         !app.isEnabled -> IceBlue
         app.isSystem -> Amber
         else -> Emerald
@@ -1195,6 +1612,10 @@ private fun AppListCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (app.safetyLevel == SafetyLevel.CRITICAL) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = DangerRed, modifier = Modifier.size(13.dp))
+                    }
                     if (app.isFavorite) {
                         Spacer(modifier = Modifier.width(4.dp))
                         Icon(Icons.Rounded.Star, contentDescription = null, tint = Amber, modifier = Modifier.size(14.dp))
@@ -1221,18 +1642,15 @@ private fun AppListCard(
                     color = TextMuted,
                     fontSize = 10.sp
                 )
-                if (!app.isEnabled) {
-                    Text(
-                        text = "BEKU",
-                        color = IceBlue,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                when {
+                    !app.isEnabled -> Text(str.frozenTag, color = IceBlue, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    app.safetyLevel == SafetyLevel.CRITICAL -> Text(str.lockedTag, color = DangerRed, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    app.safetyLevel == SafetyLevel.SAFE -> Text(str.safeTag, color = Emerald, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
 
-        // Right-edge status indicator bar (inspired by ADB AppControl)
+        // Right-edge status indicator bar
         Box(
             modifier = Modifier
                 .width(5.dp)
@@ -1248,9 +1666,9 @@ private fun MetaBadge(text: String, color: Color, bg: Color) {
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
-            .padding(horizontal = 9.dp, vertical = 3.dp)
+            .padding(horizontal = 8.dp, vertical = 3.dp)
     ) {
-        Text(text = text, color = color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        Text(text = text, color = color, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

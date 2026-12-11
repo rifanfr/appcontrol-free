@@ -6,6 +6,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -54,138 +55,218 @@ class AdbClient(private val crypto: AdbCrypto) {
     var connectedEndpoint: String = ""
         private set
 
-    suspend fun connect(host: String = "127.0.0.1", port: Int): Result<String> = withContext(Dispatchers.IO) {
-        mutex.withLock {
+    suspend fun connect(host: String = "127.0.0.1", port: Int): Result<String> {
+        return withContext(Dispatchers.IO) {
+            mutex.withLock {
+                connectLocked(host, port)
+            }
+        }
+    }
+
+    private fun connectLocked(host: String, port: Int): Result<String> {
+        disconnectLocked()
+        return try {
+            val rawSocket = Socket()
+            rawSocket.connect(InetSocketAddress(host, port), 4000)
+            rawSocket.soTimeout = 15000
+            socket = rawSocket
+            input = DataInputStream(rawSocket.getInputStream())
+            output = rawSocket.getOutputStream()
+
+            sendMessage(A_CNXN, ADB_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray(Charsets.UTF_8))
+
+            var sentSignature = false
+            var sentPubKey = false
+            var banner: String? = null
+
+            while (banner == null) {
+                val msg = readMessage()
+                when (msg.command) {
+                    A_CNXN -> {
+                        banner = String(msg.data, Charsets.UTF_8).trimEnd('\u0000')
+                        isConnected = true
+                        connectedEndpoint = "$host:$port"
+                    }
+                    A_STLS -> {
+                        sendMessage(A_STLS, STLS_VERSION, 0, ByteArray(0))
+                        val sslCtx = crypto.createAdbSslContext()
+                        val tlsSocket = sslCtx.socketFactory.createSocket(
+                            rawSocket,
+                            host,
+                            port,
+                            true
+                        ) as SSLSocket
+                        tlsSocket.enabledProtocols = tlsSocket.supportedProtocols.filter {
+                            it == "TLSv1.3" || it == "TLSv1.2"
+                        }.toTypedArray()
+                        tlsSocket.soTimeout = 15000
+                        tlsSocket.startHandshake()
+                        socket = tlsSocket
+                        input = DataInputStream(tlsSocket.getInputStream())
+                        output = tlsSocket.getOutputStream()
+                    }
+                    A_AUTH -> {
+                        if (msg.arg0 != AUTH_TOKEN) {
+                            throw IllegalStateException("Unexpected AUTH arg0=${msg.arg0}")
+                        }
+                        if (!sentSignature) {
+                            sentSignature = true
+                            val sig = crypto.signAdbToken(msg.data)
+                            sendMessage(A_AUTH, AUTH_SIGNATURE, 0, sig)
+                        } else if (!sentPubKey) {
+                            sentPubKey = true
+                            socket?.soTimeout = 60000
+                            val pubPayload = crypto.getAdbPublicKeyPayload()
+                            sendMessage(A_AUTH, AUTH_RSAPUBLICKEY, 0, pubPayload)
+                        } else {
+                            throw IllegalStateException("Autentikasi ADB ditolak perangkat.")
+                        }
+                    }
+                    else -> {
+                        throw IllegalStateException("Respon ADB tidak dikenali: 0x${msg.command.toString(16)}")
+                    }
+                }
+            }
+            Result.success(banner ?: "")
+        } catch (e: Exception) {
             disconnectLocked()
-            try {
-                val rawSocket = Socket()
-                rawSocket.connect(InetSocketAddress(host, port), 5000)
-                rawSocket.soTimeout = 15000
-                socket = rawSocket
-                input = DataInputStream(rawSocket.getInputStream())
-                output = rawSocket.getOutputStream()
+            val hint = when {
+                e.message?.contains("ECONNREFUSED", ignoreCase = true) == true ->
+                    "Port $port menolak koneksi. Pastikan Wireless Debugging aktif atau jalankan 'adb tcpip 5555'."
+                e.message?.contains("handshake", ignoreCase = true) == true ||
+                    e.message?.contains("certificate", ignoreCase = true) == true ||
+                    e.message?.contains("EOF", ignoreCase = true) == true ->
+                    "TLS ditolak: key aplikasi belum terdaftar. Import adbkey Termux atau hubungkan sekali via port 5555."
+                else -> e.message ?: "Gagal terhubung ke $host:$port"
+            }
+            Result.failure(RuntimeException(hint, e))
+        }
+    }
 
-                sendMessage(A_CNXN, ADB_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray(Charsets.UTF_8))
+    suspend fun enableTcpIp(port: Int = 5555): Result<String> {
+        return withContext(Dispatchers.IO) {
+            mutex.withLock {
+                enableTcpIpLocked(port)
+            }
+        }
+    }
 
-                var sentSignature = false
-                var sentPubKey = false
-                var banner = ""
+    private fun enableTcpIpLocked(port: Int): Result<String> {
+        if (!isConnected || socket == null || socket?.isClosed == true) {
+            return Result.failure(IllegalStateException("ADB belum terhubung."))
+        }
+        val outBuf = ByteArrayOutputStream()
+        var acked = false
+        return try {
+            socket?.soTimeout = 10000
+            val localId = localIdCounter.getAndIncrement()
+            val dest = "tcpip:$port\u0000".toByteArray(Charsets.UTF_8)
+            sendMessage(A_OPEN, localId, 0, dest)
 
-                while (true) {
-                    val msg = readMessage()
-                    when (msg.command) {
-                        A_CNXN -> {
-                            banner = String(msg.data, Charsets.UTF_8).trimEnd('\u0000')
-                            isConnected = true
-                            connectedEndpoint = "$host:$port"
+            var remoteId = 0
+            while (true) {
+                val msg = readMessage()
+                when (msg.command) {
+                    A_OKAY -> {
+                        if (msg.arg1 == localId) {
+                            remoteId = msg.arg0
+                            acked = true
+                        }
+                    }
+                    A_WRTE -> {
+                        if (msg.arg1 == localId) {
+                            remoteId = msg.arg0
+                            acked = true
+                            outBuf.write(msg.data)
+                            sendMessage(A_OKAY, localId, remoteId, ByteArray(0))
+                        }
+                    }
+                    A_CLSE -> {
+                        if (msg.arg1 == localId) {
+                            try {
+                                sendMessage(A_CLSE, localId, msg.arg0, ByteArray(0))
+                            } catch (_: Exception) {
+                            }
                             break
                         }
-                        A_STLS -> {
-                            sendMessage(A_STLS, STLS_VERSION, 0, ByteArray(0))
-                            val sslCtx = crypto.createAdbSslContext()
-                            val tlsSocket = sslCtx.socketFactory.createSocket(
-                                rawSocket,
-                                host,
-                                port,
-                                true
-                            ) as SSLSocket
-                            tlsSocket.enabledProtocols = tlsSocket.supportedProtocols.filter {
-                                it == "TLSv1.3" || it == "TLSv1.2"
-                            }.toTypedArray()
-                            tlsSocket.soTimeout = 15000
-                            tlsSocket.startHandshake()
-                            socket = tlsSocket
-                            input = DataInputStream(tlsSocket.getInputStream())
-                            output = tlsSocket.getOutputStream()
-                        }
-                        A_AUTH -> {
-                            if (msg.arg0 != AUTH_TOKEN) {
-                                throw IllegalStateException("Unexpected AUTH arg0=${msg.arg0}")
-                            }
-                            if (!sentSignature) {
-                                sentSignature = true
-                                val sig = crypto.signAdbToken(msg.data)
-                                sendMessage(A_AUTH, AUTH_SIGNATURE, 0, sig)
-                            } else if (!sentPubKey) {
-                                sentPubKey = true
-                                // Give user time to tap "Allow USB Debugging" popup on screen
-                                socket?.soTimeout = 60000
-                                val pubPayload = crypto.getAdbPublicKeyPayload()
-                                sendMessage(A_AUTH, AUTH_RSAPUBLICKEY, 0, pubPayload)
-                            } else {
-                                throw IllegalStateException("Autentikasi ADB ditolak perangkat.")
-                            }
-                        }
-                        else -> {
-                            throw IllegalStateException("Respon ADB tidak dikenali: 0x${msg.command.toString(16)}")
-                        }
                     }
                 }
-            Result.success(banner)
-            } catch (e: Exception) {
-                disconnectLocked()
-                val hint = when {
-                    e.message?.contains("ECONNREFUSED", ignoreCase = true) == true ->
-                        "Port $port menolak koneksi. Pastikan Wireless Debugging aktif atau jalankan 'adb tcpip 5555'."
-                    e.message?.contains("handshake", ignoreCase = true) == true ||
-                        e.message?.contains("certificate", ignoreCase = true) == true ||
-                        e.message?.contains("EOF", ignoreCase = true) == true ->
-                        "TLS ditolak: key aplikasi belum terdaftar. Import adbkey Termux atau hubungkan sekali via port 5555."
-                    else -> e.message ?: "Gagal terhubung ke $host:$port"
-                }
-                Result.failure<String>(RuntimeException(hint, e))
             }
-        }
-    }
-
-    suspend fun shell(command: String): Result<String> = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            if (!isConnected || socket == null || socket?.isClosed == true) {
-                return@withLock Result.failure(IllegalStateException("ADB belum terhubung."))
-            }
-            try {
-                socket?.soTimeout = 20000
-                val localId = localIdCounter.getAndIncrement()
-                val dest = "shell:$command\u0000".toByteArray(Charsets.UTF_8)
-                sendMessage(A_OPEN, localId, 0, dest)
-
-                val outBuf = ByteArrayOutputStream()
-                var remoteId = 0
-
-                while (true) {
-                    val msg = readMessage()
-                    when (msg.command) {
-                        A_OKAY -> {
-                            if (msg.arg1 == localId) {
-                                remoteId = msg.arg0
-                            }
-                        }
-                        A_WRTE -> {
-                            if (msg.arg1 == localId) {
-                                remoteId = msg.arg0
-                                outBuf.write(msg.data)
-                                sendMessage(A_OKAY, localId, remoteId, ByteArray(0))
-                            }
-                        }
-                        A_CLSE -> {
-                            if (msg.arg1 == localId) {
-                                sendMessage(A_CLSE, localId, msg.arg0, ByteArray(0))
-                                break
-                            }
-                        }
-                    }
-                }
-                Result.success(String(outBuf.toByteArray(), Charsets.UTF_8).trim())
-            } catch (e: Exception) {
-                disconnectLocked()
-                Result.failure(RuntimeException("Koneksi ADB terputus: ${e.message}", e))
-            }
-        }
-    }
-
-    suspend fun disconnect() = withContext(Dispatchers.IO) {
-        mutex.withLock {
+            val text = String(outBuf.toByteArray(), Charsets.UTF_8).trim()
             disconnectLocked()
+            if (text.contains("invalid", ignoreCase = true) || text.contains("error", ignoreCase = true)) {
+                Result.failure(RuntimeException(text))
+            } else {
+                Result.success(text.ifBlank { "restarting in TCP mode port: $port" })
+            }
+        } catch (e: Exception) {
+            val text = String(outBuf.toByteArray(), Charsets.UTF_8).trim()
+            disconnectLocked()
+            // adbd closes the current socket immediately when restarting into tcpip mode
+            if (acked || e is EOFException || text.contains("restarting", ignoreCase = true)) {
+                Result.success(text.ifBlank { "restarting in TCP mode port: $port" })
+            } else {
+                Result.failure(RuntimeException("Gagal mengaktifkan tcpip $port: ${e.message}", e))
+            }
+        }
+    }
+
+    suspend fun shell(command: String): Result<String> {
+        return withContext(Dispatchers.IO) {
+            mutex.withLock {
+                shellLocked(command)
+            }
+        }
+    }
+
+    private fun shellLocked(command: String): Result<String> {
+        if (!isConnected || socket == null || socket?.isClosed == true) {
+            return Result.failure(IllegalStateException("ADB belum terhubung."))
+        }
+        return try {
+            socket?.soTimeout = 20000
+            val localId = localIdCounter.getAndIncrement()
+            val dest = "shell:$command\u0000".toByteArray(Charsets.UTF_8)
+            sendMessage(A_OPEN, localId, 0, dest)
+
+            val outBuf = ByteArrayOutputStream()
+            var remoteId = 0
+
+            while (true) {
+                val msg = readMessage()
+                when (msg.command) {
+                    A_OKAY -> {
+                        if (msg.arg1 == localId) {
+                            remoteId = msg.arg0
+                        }
+                    }
+                    A_WRTE -> {
+                        if (msg.arg1 == localId) {
+                            remoteId = msg.arg0
+                            outBuf.write(msg.data)
+                            sendMessage(A_OKAY, localId, remoteId, ByteArray(0))
+                        }
+                    }
+                    A_CLSE -> {
+                        if (msg.arg1 == localId) {
+                            sendMessage(A_CLSE, localId, msg.arg0, ByteArray(0))
+                            break
+                        }
+                    }
+                }
+            }
+            Result.success(String(outBuf.toByteArray(), Charsets.UTF_8).trim())
+        } catch (e: Exception) {
+            disconnectLocked()
+            Result.failure(RuntimeException("Koneksi ADB terputus: ${e.message}", e))
+        }
+    }
+
+    suspend fun disconnect() {
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                disconnectLocked()
+            }
         }
     }
 
@@ -229,8 +310,8 @@ class AdbClient(private val crypto: AdbCrypto) {
         val arg0 = buf.int
         val arg1 = buf.int
         val dataLen = buf.int
-        buf.int // checksum
-        buf.int // magic
+        buf.int
+        buf.int
 
         val data = if (dataLen > 0) {
             ByteArray(dataLen).also { inp.readFully(it) }

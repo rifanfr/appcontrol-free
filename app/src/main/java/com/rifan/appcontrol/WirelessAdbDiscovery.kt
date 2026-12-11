@@ -4,9 +4,14 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 
+data class DiscoveredAdbService(
+    val host: String,
+    val port: Int
+)
+
 class WirelessAdbDiscovery(
     context: Context,
-    private val onPortFound: (Int) -> Unit
+    private val onServiceFound: (DiscoveredAdbService) -> Unit
 ) {
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private var discoveryListener: NsdManager.DiscoveryListener? = null
@@ -21,7 +26,8 @@ class WirelessAdbDiscovery(
                     override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
                         if (serviceInfo.port > 0) {
-                            onPortFound(serviceInfo.port)
+                            val hostAddr = serviceInfo.host?.hostAddress ?: "127.0.0.1"
+                            onServiceFound(DiscoveredAdbService(hostAddr, serviceInfo.port))
                         }
                     }
                 })

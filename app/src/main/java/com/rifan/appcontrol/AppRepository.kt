@@ -5,6 +5,8 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.os.Build
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -19,6 +21,7 @@ data class AppEntry(
     val apkSizeBytes: Long,
     val isSplitApk: Boolean,
     val isSystem: Boolean,
+    val safetyLevel: SafetyLevel,
     val isEnabled: Boolean,
     val isFavorite: Boolean,
     val isNetworkBlocked: Boolean,
@@ -41,12 +44,32 @@ data class AppEntry(
     }
 }
 
+data class DeletedAppRecord(
+    val packageName: String,
+    val label: String,
+    val isSystem: Boolean,
+    val deletedAtMs: Long
+) {
+    fun formattedDate(): String {
+        val sdf = SimpleDateFormat("dd/MM HH:mm", Locale.US)
+        return sdf.format(Date(deletedAtMs))
+    }
+}
+
 class AppRepository(
     private val context: Context,
     val adb: AdbClient
 ) {
     private val pm = context.packageManager
     private val prefs = context.getSharedPreferences("appcontrol_prefs", Context.MODE_PRIVATE)
+
+    fun getLanguage(): AppLang {
+        return AppLang.fromCode(prefs.getString("app_lang", "ID"))
+    }
+
+    fun setLanguage(lang: AppLang) {
+        prefs.edit().putString("app_lang", lang.code).apply()
+    }
 
     fun getFavoritePackages(): Set<String> {
         return prefs.getStringSet("favorites", emptySet()) ?: emptySet()
@@ -63,6 +86,64 @@ class AppRepository(
         }
         prefs.edit().putStringSet("favorites", set).apply()
         return nowFav
+    }
+
+    fun getRecycleBin(): List<DeletedAppRecord> {
+        val raw = prefs.getString("recycle_bin_json", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<DeletedAppRecord>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    DeletedAppRecord(
+                        packageName = obj.optString("pkg", ""),
+                        label = obj.optString("label", ""),
+                        isSystem = obj.optBoolean("sys", false),
+                        deletedAtMs = obj.optLong("ts", 0L)
+                    )
+                )
+            }
+            list.filter { it.packageName.isNotBlank() }.sortedByDescending { it.deletedAtMs }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveRecycleBin(items: List<DeletedAppRecord>) {
+        val arr = JSONArray()
+        items.take(150).forEach { rec ->
+            val obj = JSONObject()
+            obj.put("pkg", rec.packageName)
+            obj.put("label", rec.label)
+            obj.put("sys", rec.isSystem)
+            obj.put("ts", rec.deletedAtMs)
+            arr.put(obj)
+        }
+        prefs.edit().putString("recycle_bin_json", arr.toString()).apply()
+    }
+
+    fun recordDeletedApp(app: AppEntry) {
+        val current = getRecycleBin().filterNot { it.packageName == app.packageName }.toMutableList()
+        current.add(
+            0,
+            DeletedAppRecord(
+                packageName = app.packageName,
+                label = app.label,
+                isSystem = app.isSystem,
+                deletedAtMs = System.currentTimeMillis()
+            )
+        )
+        saveRecycleBin(current)
+    }
+
+    fun removeFromRecycleBin(packageName: String) {
+        val current = getRecycleBin().filterNot { it.packageName == packageName }
+        saveRecycleBin(current)
+    }
+
+    fun clearRecycleBin() {
+        prefs.edit().remove("recycle_bin_json").apply()
     }
 
     suspend fun fetchNetworkBlockedUids(): Set<Int> {
@@ -96,6 +177,7 @@ class AppRepository(
             } else 0L
 
             val splitCount = (info.splitPublicSourceDirs ?: info.splitSourceDirs)?.size ?: 0
+            val safety = PackageSafety.classify(info.packageName, isSystem)
 
             AppEntry(
                 label = try { info.loadLabel(pm).toString() } catch (_: Exception) { info.packageName },
@@ -107,6 +189,7 @@ class AppRepository(
                 apkSizeBytes = ApkBackupManager.calculateTotalApkBytes(info),
                 isSplitApk = splitCount > 0,
                 isSystem = isSystem,
+                safetyLevel = safety,
                 isEnabled = info.enabled,
                 isFavorite = favorites.contains(info.packageName),
                 isNetworkBlocked = blockedUids.contains(info.uid),
@@ -133,20 +216,33 @@ class AppRepository(
         }
     }
 
-    suspend fun uninstallApp(pkg: String): Result<String> {
-        return adb.shell("pm uninstall --user 0 $pkg").map { out ->
+    suspend fun uninstallApp(app: AppEntry, keepData: Boolean = false): Result<String> {
+        if (PackageSafety.isUninstallLocked(app.packageName, app.isSystem)) {
+            return Result.failure(IllegalStateException("Anti-Bootloop Lock: ${app.packageName}"))
+        }
+        val cmd = if (keepData) {
+            "pm uninstall -k --user 0 ${app.packageName}"
+        } else {
+            "pm uninstall --user 0 ${app.packageName}"
+        }
+        return adb.shell(cmd).map { out ->
             if (!out.contains("Success", ignoreCase = true) && out.isNotBlank()) {
                 throw RuntimeException(out)
             }
-            "Uninstalled $pkg"
+            recordDeletedApp(app)
+            "Uninstalled ${app.packageName}"
         }
     }
 
     suspend fun reinstallExisting(pkg: String): Result<String> {
         return adb.shell("cmd package install-existing $pkg").map { out ->
-            if (out.contains("not installed", ignoreCase = true) || out.contains("Exception", ignoreCase = true)) {
+            if (out.contains("not installed", ignoreCase = true) ||
+                out.contains("doesn't exist", ignoreCase = true) ||
+                out.contains("Exception", ignoreCase = true)
+            ) {
                 throw RuntimeException(out)
             }
+            removeFromRecycleBin(pkg)
             out.ifBlank { "Restored $pkg" }
         }
     }
@@ -159,7 +255,7 @@ class AppRepository(
         }
         val bgOp = if (block) "ignore" else "allow"
         return adb.shell("$netCmd && appops set $pkg RUN_ANY_IN_BACKGROUND $bgOp").map {
-            if (block) "Data latar belakang diblokir ($pkg)" else "Akses jaringan dipulihkan ($pkg)"
+            if (block) "Blocked background data ($pkg)" else "Unblocked network ($pkg)"
         }
     }
 
