@@ -128,6 +128,7 @@ fun AppControlScreen() {
 
     var showRecycleBinSheet by remember { mutableStateOf(false) }
     var restorePkgInput by remember { mutableStateOf("") }
+    var errorDetailDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     // Auto-discover Android 11+ Wireless Debugging local ports via mDNS
     DisposableEffect(Unit) {
@@ -370,14 +371,21 @@ fun AppControlScreen() {
             var ok = 0
             var fail = 0
             var lastError = ""
+            val errorLines = mutableListOf<String>()
             targets.forEachIndexed { idx, app ->
                 batchProgressText = "$actionName (${idx + 1}/${targets.size}): ${app.label}"
-                val res = withContext(Dispatchers.IO) { action(app) }
+                val res = try {
+                    withContext(Dispatchers.IO) { action(app) }
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
                 if (res.isSuccess) {
                     ok++
                 } else {
                     fail++
-                    lastError = res.exceptionOrNull()?.message ?: "Error"
+                    val msg = res.exceptionOrNull()?.message ?: "Error"
+                    lastError = msg
+                    errorLines.add("${app.label} (${app.packageName}):\n$msg")
                 }
             }
             batchProgressText = null
@@ -388,9 +396,12 @@ fun AppControlScreen() {
             val summary = if (fail == 0) {
                 str.toastBatchOk(actionName, ok)
             } else {
-                str.toastBatchPartial(actionName, ok, fail, lastError)
+                str.toastBatchPartial(actionName, ok, fail, lastError.take(120))
             }
             Toast.makeText(context, summary, Toast.LENGTH_LONG).show()
+            if (errorLines.isNotEmpty()) {
+                errorDetailDialog = "$actionName ($fail gagal)" to errorLines.joinToString("\n\n")
+            }
         }
     }
 
@@ -817,10 +828,11 @@ fun AppControlScreen() {
                         }
                     }
 
-                    if (!statusMessage.isNullOrBlank()) {
+                    val sm = statusMessage
+                    if (!sm.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = statusMessage!!,
+                            text = sm,
                             color = if (isConnected) Emerald else Amber,
                             fontSize = 11.sp,
                             lineHeight = 15.sp
@@ -1513,6 +1525,41 @@ fun AppControlScreen() {
                 }
             }
         }
+    }
+
+    // Full Error Detail Dialog (prevents truncated Toast & makes ADB errors copyable)
+    errorDetailDialog?.let { (title, body) ->
+        AlertDialog(
+            onDismissRequest = { errorDetailDialog = null },
+            containerColor = CardDark,
+            title = {
+                Text(title, color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    text = body,
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .heightIn(max = 280.dp)
+                        .verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { errorDetailDialog = null }) {
+                    Text(str.close, color = Emerald, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    copyText("Error", body)
+                    errorDetailDialog = null
+                }) {
+                    Text(str.quickCopyPkg.replace("pkg", "Log"), color = TextMuted)
+                }
+            }
+        )
     }
 
     // Batch Progress Overlay Dialog

@@ -199,8 +199,11 @@ class AppRepository(
     }
 
     suspend fun enableApp(pkg: String): Result<String> {
-        return adb.shell("pm enable $pkg").map { out ->
-            if (out.contains("Exception", ignoreCase = true) || out.contains("Error", ignoreCase = true)) {
+        return adb.shell("pm enable $pkg").mapCatching { out ->
+            if (out.contains("Exception", ignoreCase = true) ||
+                out.contains("Error", ignoreCase = true) ||
+                out.contains("Failure", ignoreCase = true)
+            ) {
                 throw RuntimeException(out)
             }
             out.ifBlank { "Enabled $pkg" }
@@ -208,9 +211,14 @@ class AppRepository(
     }
 
     suspend fun disableApp(pkg: String): Result<String> {
-        return adb.shell("pm disable-user --user 0 $pkg").map { out ->
-            if (out.contains("SecurityException", ignoreCase = true) || out.contains("Exception", ignoreCase = true)) {
-                throw RuntimeException("Sistem menolak disable (HyperOS/OEM kadang memblokir disable untuk paket tertentu; gunakan Uninstall).\n$out")
+        return adb.shell("pm disable-user --user 0 $pkg").mapCatching { out ->
+            if (out.contains("SecurityException", ignoreCase = true) ||
+                out.contains("Exception", ignoreCase = true) ||
+                out.contains("Error", ignoreCase = true) ||
+                out.contains("Failure", ignoreCase = true) ||
+                out.contains("cannot change component state", ignoreCase = true)
+            ) {
+                throw RuntimeException("HyperOS/Android menolak disable untuk $pkg (pakai Uninstall di tab Sistem atau Block Network).\n$out")
             }
             out.ifBlank { "Disabled $pkg" }
         }
@@ -225,7 +233,7 @@ class AppRepository(
         } else {
             "pm uninstall --user 0 ${app.packageName}"
         }
-        return adb.shell(cmd).map { out ->
+        return adb.shell(cmd).mapCatching { out ->
             if (!out.contains("Success", ignoreCase = true) && out.isNotBlank()) {
                 throw RuntimeException(out)
             }
@@ -235,10 +243,12 @@ class AppRepository(
     }
 
     suspend fun reinstallExisting(pkg: String): Result<String> {
-        return adb.shell("cmd package install-existing $pkg").map { out ->
+        return adb.shell("cmd package install-existing $pkg").mapCatching { out ->
             if (out.contains("not installed", ignoreCase = true) ||
                 out.contains("doesn't exist", ignoreCase = true) ||
-                out.contains("Exception", ignoreCase = true)
+                out.contains("Exception", ignoreCase = true) ||
+                out.contains("Error", ignoreCase = true) ||
+                out.contains("Failure", ignoreCase = true)
             ) {
                 throw RuntimeException(out)
             }
@@ -254,12 +264,12 @@ class AppRepository(
             "cmd netpolicy remove restrict-background-blacklist $uid"
         }
         val bgOp = if (block) "ignore" else "allow"
-        return adb.shell("$netCmd && appops set $pkg RUN_ANY_IN_BACKGROUND $bgOp").map {
+        return adb.shell("$netCmd && appops set $pkg RUN_ANY_IN_BACKGROUND $bgOp").mapCatching {
             if (block) "Blocked background data ($pkg)" else "Unblocked network ($pkg)"
         }
     }
 
     suspend fun forceStop(pkg: String): Result<String> {
-        return adb.shell("am force-stop $pkg").map { "Force stopped $pkg" }
+        return adb.shell("am force-stop $pkg").mapCatching { "Force stopped $pkg" }
     }
 }
