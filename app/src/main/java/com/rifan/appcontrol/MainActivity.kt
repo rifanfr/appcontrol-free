@@ -1054,10 +1054,13 @@ fun AppControlScreen() {
                         )
                     }
                     IconButton(onClick = {
-                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.parse("package:${app.packageName}")
+                        try {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:${app.packageName}")
+                            }
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
                         }
-                        context.startActivity(intent)
                     }) {
                         Icon(Icons.Rounded.Info, contentDescription = "App Info", tint = Emerald)
                     }
@@ -1193,7 +1196,7 @@ fun AppControlScreen() {
                     icon = Icons.Rounded.AcUnit,
                     label = str.actionDisable,
                     tint = IceBlue,
-                    enabled = !app.isFrozen
+                    enabled = !app.isHiddenFrozen && app.isEnabled
                 ) {
                     if (requireAdbOrWarn()) {
                         activeDetailApp = null
@@ -1205,7 +1208,7 @@ fun AppControlScreen() {
                     icon = if (isLocked) Icons.Rounded.Lock else Icons.Rounded.DeleteOutline,
                     label = if (isLocked) str.actionUninstallLocked else str.actionUninstall,
                     tint = if (isLocked) TextMuted else DangerRed,
-                    enabled = !isLocked
+                    enabled = !isLocked && !app.isHiddenFrozen
                 ) {
                     if (isLocked) {
                         Toast.makeText(context, str.toastLockedCannotUninstall, Toast.LENGTH_LONG).show()
@@ -1218,7 +1221,8 @@ fun AppControlScreen() {
                 SheetActionRow(
                     icon = Icons.Rounded.WifiOff,
                     label = if (app.isNetworkBlocked) str.actionUnblockNet else str.actionBlockNet,
-                    tint = Amber
+                    tint = Amber,
+                    enabled = !app.isHiddenFrozen
                 ) {
                     if (requireAdbOrWarn()) {
                         val targetBlock = !app.isNetworkBlocked

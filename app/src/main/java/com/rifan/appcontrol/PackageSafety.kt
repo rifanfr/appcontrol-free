@@ -123,6 +123,7 @@ object PackageSafety {
         "com.google.android.apps.wellbeing",
         "com.google.android.feedback",
         "com.google.android.marvin.talkback",
+        "com.google.android.youtube",
         "com.google.android.apps.youtube.music",
         "com.google.android.apps.podcasts",
         "com.google.android.apps.subscriptions.red",

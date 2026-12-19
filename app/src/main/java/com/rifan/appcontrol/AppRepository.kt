@@ -23,6 +23,7 @@ data class AppEntry(
     val isSystem: Boolean,
     val safetyLevel: SafetyLevel,
     val isEnabled: Boolean,
+    val isHiddenFrozen: Boolean,
     val isSuspended: Boolean,
     val isDeepStandby: Boolean,
     val isFavorite: Boolean,
@@ -30,7 +31,7 @@ data class AppEntry(
     val icon: Drawable?
 ) {
     val isFrozen: Boolean
-        get() = !isEnabled || isSuspended || isDeepStandby
+        get() = !isEnabled || isHiddenFrozen || isSuspended || isDeepStandby
 
     fun formattedSize(): String {
         val mb = apkSizeBytes / (1024.0 * 1024.0)
@@ -110,6 +111,44 @@ class AppRepository(
         }
     }
 
+    // Track system apps frozen via HyperOS True-Freeze (pm uninstall -k --user 0)
+    // so they appear right in the Frozen tab with real icon & 1-click Unfreeze
+    private fun getHiddenFrozenMap(): MutableMap<String, String> {
+        val raw = prefs.getString("hidden_frozen_json", null) ?: return mutableMapOf()
+        val result = mutableMapOf<String, String>()
+        try {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k.isNotBlank()) {
+                    result[k] = obj.optString(k, k)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    private fun saveHiddenFrozenMap(map: Map<String, String>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString("hidden_frozen_json", obj.toString()).apply()
+    }
+
+    private fun addHiddenFrozen(packageName: String, label: String) {
+        val map = getHiddenFrozenMap()
+        map[packageName] = label
+        saveHiddenFrozenMap(map)
+    }
+
+    private fun removeHiddenFrozen(packageName: String) {
+        val map = getHiddenFrozenMap()
+        if (map.remove(packageName) != null) {
+            saveHiddenFrozenMap(map)
+        }
+    }
+
     fun getRecycleBin(): List<DeletedAppRecord> {
         val raw = prefs.getString("recycle_bin_json", null) ?: return emptyList()
         return try {
@@ -178,11 +217,27 @@ class AppRepository(
     suspend fun loadApps(includeSystem: Boolean): List<AppEntry> {
         val favorites = getFavoritePackages()
         val standbyPkgs = getDeepStandbyPackages()
+        val hiddenMap = getHiddenFrozenMap()
         val blockedUids = fetchNetworkBlockedUids()
         val flags = PackageManager.MATCH_DISABLED_COMPONENTS or PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
         val installed = pm.getInstalledApplications(flags)
+        val installedPkgNames = installed.map { it.packageName }.toSet()
 
-        return installed.mapNotNull { info ->
+        // Clean up any hidden-frozen entry that was restored externally (e.g., Play Store / CLI)
+        var hiddenMapChanged = false
+        val activeHiddenEntries = hiddenMap.filterKeys { pkg ->
+            if (installedPkgNames.contains(pkg)) {
+                hiddenMapChanged = true
+                false
+            } else {
+                true
+            }
+        }
+        if (hiddenMapChanged) {
+            saveHiddenFrozenMap(activeHiddenEntries)
+        }
+
+        val entries = installed.mapNotNull { info ->
             if (info.packageName == context.packageName) return@mapNotNull null
             val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             if (!includeSystem && isSystem) return@mapNotNull null
@@ -216,13 +271,65 @@ class AppRepository(
                 isSystem = isSystem,
                 safetyLevel = safety,
                 isEnabled = info.enabled,
+                isHiddenFrozen = false,
                 isSuspended = isSuspended,
                 isDeepStandby = isStandby,
                 isFavorite = favorites.contains(info.packageName),
                 isNetworkBlocked = blockedUids.contains(info.uid),
                 icon = try { info.loadIcon(pm) } catch (_: Exception) { null }
             )
+        }.toMutableList()
+
+        // Always merge Hidden-Frozen apps into the main list so 1-click Unfreeze is right in the Beku tab
+        activeHiddenEntries.forEach { (pkg, savedLabel) ->
+            val unInfo = try {
+                pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+            } catch (_: Exception) {
+                null
+            }
+            val unPkgInfo = try {
+                pm.getPackageInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+            } catch (_: Exception) {
+                null
+            }
+            val verCode = if (unPkgInfo != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) unPkgInfo.longVersionCode else {
+                    @Suppress("DEPRECATION")
+                    unPkgInfo.versionCode.toLong()
+                }
+            } else 0L
+            val splitCount = (unInfo?.splitPublicSourceDirs ?: unInfo?.splitSourceDirs)?.size ?: 0
+            val safety = PackageSafety.classify(pkg, true)
+            val label = try {
+                unInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: savedLabel
+            } catch (_: Exception) {
+                savedLabel
+            }
+
+            entries.add(
+                AppEntry(
+                    label = label,
+                    packageName = pkg,
+                    versionName = unPkgInfo?.versionName ?: "1.0",
+                    versionCode = verCode,
+                    lastUpdateTime = unPkgInfo?.lastUpdateTime ?: 0L,
+                    uid = unInfo?.uid ?: 0,
+                    apkSizeBytes = if (unInfo != null) ApkBackupManager.calculateTotalApkBytes(unInfo) else 0L,
+                    isSplitApk = splitCount > 0,
+                    isSystem = true,
+                    safetyLevel = safety,
+                    isEnabled = false,
+                    isHiddenFrozen = true,
+                    isSuspended = false,
+                    isDeepStandby = false,
+                    isFavorite = favorites.contains(pkg),
+                    isNetworkBlocked = false,
+                    icon = try { unInfo?.loadIcon(pm) } catch (_: Exception) { null }
+                )
+            )
         }
+
+        return entries
     }
 
     private fun hasAdbError(out: String): Boolean {
@@ -236,6 +343,23 @@ class AppRepository(
 
     suspend fun enableApp(app: AppEntry): Result<String> {
         val pkg = app.packageName
+        if (app.isHiddenFrozen) {
+            val res = adb.shell("cmd package install-existing $pkg")
+            if (res.isFailure) return res
+            val out = res.getOrNull().orEmpty()
+            if (out.contains("not installed", ignoreCase = true) ||
+                out.contains("doesn't exist", ignoreCase = true) ||
+                hasAdbError(out)
+            ) {
+                return Result.failure(RuntimeException(out))
+            }
+            // Clear any leftover suspended/inactive flags silently
+            adb.shell("pm unsuspend --user 0 $pkg; am set-inactive $pkg false; appops set $pkg RUN_ANY_IN_BACKGROUND allow")
+            removeHiddenFrozen(pkg)
+            removeDeepStandby(pkg)
+            return Result.success("Aktif kembali: ${app.label}")
+        }
+
         if (!app.isEnabled) {
             val res = adb.shell("pm enable $pkg")
             if (res.isFailure) return res
@@ -269,17 +393,30 @@ class AppRepository(
 
     suspend fun disableApp(app: AppEntry): Result<String> {
         val pkg = app.packageName
-        // Tier 1: Standard pm disable-user --user 0
+        // Tier 1: Standard pm disable-user --user 0 (works on all User apps & non-restricted OEM apps; hides icon cleanly)
         val disableRes = adb.shell("pm disable-user --user 0 $pkg")
         if (disableRes.isFailure) return disableRes
         val out = disableRes.getOrNull().orEmpty()
         if (!hasAdbError(out)) {
             adb.shell("am force-stop $pkg")
             removeDeepStandby(pkg)
-            return Result.success("Beku (Disable): ${app.label}")
+            removeHiddenFrozen(pkg)
+            return Result.success("Beku: ${app.label} (ikon disembunyikan)")
         }
 
-        // Tier 2: HyperOS/OEM blocked disable-user -> Auto-fallback to pm suspend + force-stop
+        // Tier 2: HyperOS blocked disable-user on a System app -> True Freeze via uninstall -k --user 0
+        // Hides icon 100%, kills app completely, keeps user data (-k), 1-click Unfreeze in Beku tab!
+        if (app.isSystem && !PackageSafety.isUninstallLocked(pkg, true)) {
+            val hideRes = adb.shell("pm uninstall -k --user 0 $pkg")
+            val hideOut = hideRes.getOrNull().orEmpty()
+            if (hideRes.isSuccess && (hideOut.contains("Success", ignoreCase = true) || hideOut.isBlank())) {
+                addHiddenFrozen(pkg, app.label)
+                removeDeepStandby(pkg)
+                return Result.success("Beku (HyperOS): ${app.label} — ikon hilang, data aman!")
+            }
+        }
+
+        // Tier 3 (Emergency fallback only for Anti-Bootloop locked packages or if uninstall -k is blocked):
         val suspendRes = adb.shell("pm suspend --user 0 $pkg")
         val suspendOut = suspendRes.getOrNull().orEmpty()
         val suspendOk = suspendRes.isSuccess &&
@@ -289,15 +426,14 @@ class AppRepository(
         if (suspendOk) {
             adb.shell("am force-stop $pkg; am set-inactive $pkg true; appops set $pkg RUN_ANY_IN_BACKGROUND ignore")
             removeDeepStandby(pkg)
-            return Result.success("Bypass HyperOS (Suspend): ${app.label} dibekukan!")
+            return Result.success("Suspend (Paket Terkunci): ${app.label}")
         }
 
-        // Tier 3: Both disable & suspend blocked -> Brevent-style Deep Standby (Force-Stop + Inactive + AppOps + NetPolicy)
         val standbyCmd = "am force-stop $pkg; am set-inactive $pkg true; appops set $pkg RUN_ANY_IN_BACKGROUND ignore; appops set $pkg RUN_IN_BACKGROUND ignore; cmd netpolicy add restrict-background-blacklist ${app.uid}"
         val standbyRes = adb.shell(standbyCmd)
         if (standbyRes.isFailure) return standbyRes
         addDeepStandby(pkg)
-        return Result.success("Bypass HyperOS (Standby Brevent): ${app.label} dibekukan!")
+        return Result.success("Standby: ${app.label} dibekukan")
     }
 
     suspend fun uninstallApp(app: AppEntry, keepData: Boolean = false): Result<String> {
@@ -313,6 +449,7 @@ class AppRepository(
             if (!out.contains("Success", ignoreCase = true) && out.isNotBlank()) {
                 throw RuntimeException(out)
             }
+            removeHiddenFrozen(app.packageName)
             removeDeepStandby(app.packageName)
             recordDeletedApp(app)
             "Uninstalled ${app.packageName}"
@@ -327,6 +464,8 @@ class AppRepository(
             ) {
                 throw RuntimeException(out)
             }
+            adb.shell("pm unsuspend --user 0 $pkg")
+            removeHiddenFrozen(pkg)
             removeFromRecycleBin(pkg)
             out.ifBlank { "Restored $pkg" }
         }
