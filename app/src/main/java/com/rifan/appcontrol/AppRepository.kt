@@ -43,10 +43,10 @@ data class AppEntry(
         }
     }
 
-    fun formattedUpdatedDate(): String {
+    fun formattedUpdatedDate(prefix: String = "Updated"): String {
         if (lastUpdateTime <= 0L) return "-"
         val sdf = SimpleDateFormat("yyyy.MM.dd", Locale.US)
-        return "Updated ${sdf.format(Date(lastUpdateTime))}"
+        return "$prefix ${sdf.format(Date(lastUpdateTime))}"
     }
 }
 
@@ -72,6 +72,8 @@ class AppRepository(
     fun getLanguage(): AppLang {
         return AppLang.fromCode(prefs.getString("app_lang", "ID"))
     }
+
+    private fun s(): AppStrings = stringsFor(getLanguage())
 
     fun setLanguage(lang: AppLang) {
         prefs.edit().putString("app_lang", lang.code).apply()
@@ -357,7 +359,7 @@ class AppRepository(
             adb.shell("pm unsuspend --user 0 $pkg; am set-inactive $pkg false; appops set $pkg RUN_ANY_IN_BACKGROUND allow")
             removeHiddenFrozen(pkg)
             removeDeepStandby(pkg)
-            return Result.success("Aktif kembali: ${app.label}")
+            return Result.success(s().toastEnabled(app.label))
         }
 
         if (!app.isEnabled) {
@@ -388,7 +390,7 @@ class AppRepository(
             adb.shell(restoreCmd)
             removeDeepStandby(pkg)
         }
-        return Result.success("Aktif kembali: ${app.label}")
+        return Result.success(s().toastEnabled(app.label))
     }
 
     suspend fun disableApp(app: AppEntry): Result<String> {
@@ -401,7 +403,7 @@ class AppRepository(
             adb.shell("am force-stop $pkg")
             removeDeepStandby(pkg)
             removeHiddenFrozen(pkg)
-            return Result.success("Beku: ${app.label} (ikon disembunyikan)")
+            return Result.success(s().toastFrozenNormal(app.label))
         }
 
         // Tier 2: HyperOS blocked disable-user on a System app -> True Freeze via uninstall -k --user 0
@@ -412,7 +414,7 @@ class AppRepository(
             if (hideRes.isSuccess && (hideOut.contains("Success", ignoreCase = true) || hideOut.isBlank())) {
                 addHiddenFrozen(pkg, app.label)
                 removeDeepStandby(pkg)
-                return Result.success("Beku (HyperOS): ${app.label} — ikon hilang, data aman!")
+                return Result.success(s().toastFrozenHyperOs(app.label))
             }
         }
 
@@ -426,19 +428,19 @@ class AppRepository(
         if (suspendOk) {
             adb.shell("am force-stop $pkg; am set-inactive $pkg true; appops set $pkg RUN_ANY_IN_BACKGROUND ignore")
             removeDeepStandby(pkg)
-            return Result.success("Suspend (Paket Terkunci): ${app.label}")
+            return Result.success(s().toastFrozenSuspend(app.label))
         }
 
         val standbyCmd = "am force-stop $pkg; am set-inactive $pkg true; appops set $pkg RUN_ANY_IN_BACKGROUND ignore; appops set $pkg RUN_IN_BACKGROUND ignore; cmd netpolicy add restrict-background-blacklist ${app.uid}"
         val standbyRes = adb.shell(standbyCmd)
         if (standbyRes.isFailure) return standbyRes
         addDeepStandby(pkg)
-        return Result.success("Standby: ${app.label} dibekukan")
+        return Result.success(s().toastFrozenStandby(app.label))
     }
 
     suspend fun uninstallApp(app: AppEntry, keepData: Boolean = false): Result<String> {
         if (PackageSafety.isUninstallLocked(app.packageName, app.isSystem)) {
-            return Result.failure(IllegalStateException("Anti-Bootloop Lock: ${app.packageName}"))
+            return Result.failure(IllegalStateException(s().errAntiBootloopLock(app.packageName)))
         }
         val cmd = if (keepData) {
             "pm uninstall -k --user 0 ${app.packageName}"
@@ -452,7 +454,7 @@ class AppRepository(
             removeHiddenFrozen(app.packageName)
             removeDeepStandby(app.packageName)
             recordDeletedApp(app)
-            "Uninstalled ${app.packageName}"
+            s().toastUninstalled(app.label)
         }
     }
 
@@ -467,7 +469,7 @@ class AppRepository(
             adb.shell("pm unsuspend --user 0 $pkg")
             removeHiddenFrozen(pkg)
             removeFromRecycleBin(pkg)
-            out.ifBlank { "Restored $pkg" }
+            s().toastRestored(pkg)
         }
     }
 
@@ -479,11 +481,11 @@ class AppRepository(
         }
         val bgOp = if (block) "ignore" else "allow"
         return adb.shell("$netCmd; appops set $pkg RUN_ANY_IN_BACKGROUND $bgOp").mapCatching {
-            if (block) "Blocked background data ($pkg)" else "Unblocked network ($pkg)"
+            if (block) s().toastNetBlocked(pkg) else s().toastNetUnblocked(pkg)
         }
     }
 
     suspend fun forceStop(pkg: String): Result<String> {
-        return adb.shell("am force-stop $pkg").mapCatching { "Force stopped $pkg" }
+        return adb.shell("am force-stop $pkg").mapCatching { s().toastForceStopped(pkg) }
     }
 }

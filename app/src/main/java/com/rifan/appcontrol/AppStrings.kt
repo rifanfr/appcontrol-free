@@ -113,7 +113,24 @@ data class AppStrings(
     val actBackup: String,
     val actBlockNet: String,
     val actUnblockNet: String,
-    val actForceStop: String
+    val actForceStop: String,
+    val toastEnabled: (String) -> String,
+    val toastFrozenNormal: (String) -> String,
+    val toastFrozenHyperOs: (String) -> String,
+    val toastFrozenSuspend: (String) -> String,
+    val toastFrozenStandby: (String) -> String,
+    val toastUninstalled: (String) -> String,
+    val toastRestored: (String) -> String,
+    val toastNetBlocked: (String) -> String,
+    val toastNetUnblocked: (String) -> String,
+    val toastForceStopped: (String) -> String,
+    val errAntiBootloopLock: (String) -> String,
+    val errDialogTitle: (action: String, fail: Int) -> String,
+    val errRestoreFailed: String,
+    val errEmptyFile: String,
+    val errTcpIpFailed: String,
+    val copyLogBtn: String,
+    val updatedPrefix: String
 )
 
 fun stringsFor(lang: AppLang): AppStrings = when (lang) {
@@ -221,7 +238,24 @@ fun stringsFor(lang: AppLang): AppStrings = when (lang) {
         actBackup = "Backup APK",
         actBlockNet = "Blokir Jaringan",
         actUnblockNet = "Pulihkan Jaringan",
-        actForceStop = "Force Stop"
+        actForceStop = "Force Stop",
+        toastEnabled = { "Aktif kembali: $it" },
+        toastFrozenNormal = { "Beku: $it (ikon disembunyikan)" },
+        toastFrozenHyperOs = { "Beku (HyperOS): $it — ikon hilang, data aman!" },
+        toastFrozenSuspend = { "Suspend (Paket Terkunci): $it" },
+        toastFrozenStandby = { "Standby: $it dibekukan" },
+        toastUninstalled = { "Terhapus: $it" },
+        toastRestored = { "Dipulihkan: $it" },
+        toastNetBlocked = { "Jaringan latar belakang diblokir: $it" },
+        toastNetUnblocked = { "Jaringan dipulihkan: $it" },
+        toastForceStopped = { "Paksa berhenti: $it" },
+        errAntiBootloopLock = { "Kunci Anti-Bootloop: $it" },
+        errDialogTitle = { act, fail -> "$act ($fail gagal)" },
+        errRestoreFailed = "Gagal memulihkan",
+        errEmptyFile = "File kosong",
+        errTcpIpFailed = "Gagal mengaktifkan tcpip 5555",
+        copyLogBtn = "Salin Log",
+        updatedPrefix = "Diperbarui"
     )
 
     AppLang.EN -> AppStrings(
@@ -328,6 +362,23 @@ fun stringsFor(lang: AppLang): AppStrings = when (lang) {
         actBackup = "APK Backup",
         actBlockNet = "Block Network",
         actUnblockNet = "Unblock Network",
-        actForceStop = "Force Stop"
+        actForceStop = "Force Stop",
+        toastEnabled = { "Enabled: $it" },
+        toastFrozenNormal = { "Frozen: $it (icon hidden)" },
+        toastFrozenHyperOs = { "Frozen (HyperOS): $it — icon hidden, data kept!" },
+        toastFrozenSuspend = { "Suspended (Locked Package): $it" },
+        toastFrozenStandby = { "Standby: $it frozen" },
+        toastUninstalled = { "Uninstalled: $it" },
+        toastRestored = { "Restored: $it" },
+        toastNetBlocked = { "Background network blocked: $it" },
+        toastNetUnblocked = { "Network unblocked: $it" },
+        toastForceStopped = { "Force stopped: $it" },
+        errAntiBootloopLock = { "Anti-Bootloop Lock: $it" },
+        errDialogTitle = { act, fail -> "$act ($fail failed)" },
+        errRestoreFailed = "Restore failed",
+        errEmptyFile = "Empty file",
+        errTcpIpFailed = "Failed to enable tcpip 5555",
+        copyLogBtn = "Copy Log",
+        updatedPrefix = "Updated"
     )
 }

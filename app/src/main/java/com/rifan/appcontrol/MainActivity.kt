@@ -164,7 +164,7 @@ fun AppControlScreen() {
             scope.launch(Dispatchers.IO) {
                 val res = try {
                     val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?: throw IllegalStateException("Empty file")
+                        ?: throw IllegalStateException(str.errEmptyFile)
                     crypto.importPemPrivateKey(text)
                 } catch (e: Exception) {
                     Result.failure(e)
@@ -329,7 +329,7 @@ fun AppControlScreen() {
                 val tcpRes = adbClient.enableTcpIp(5555)
                 if (tcpRes.isFailure) {
                     isConnected = false
-                    statusMessage = tcpRes.exceptionOrNull()?.message ?: "tcpip 5555 failed"
+                    statusMessage = tcpRes.exceptionOrNull()?.message ?: str.errTcpIpFailed
                     return@launch
                 }
 
@@ -402,7 +402,7 @@ fun AppControlScreen() {
             }
             Toast.makeText(context, summary, Toast.LENGTH_LONG).show()
             if (errorLines.isNotEmpty()) {
-                errorDetailDialog = "$actionName ($fail gagal)" to errorLines.joinToString("\n\n")
+                errorDetailDialog = str.errDialogTitle(actionName, fail) to errorLines.joinToString("\n\n")
             }
         }
     }
@@ -1118,7 +1118,7 @@ fun AppControlScreen() {
                 ) {
                     Column {
                         Text("v${app.versionName} (${app.versionCode})", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        Text(app.formattedUpdatedDate(), color = TextMuted, fontSize = 11.sp)
+                        Text(app.formattedUpdatedDate(str.updatedPrefix), color = TextMuted, fontSize = 11.sp)
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text(app.formattedSize(), color = Emerald, fontSize = 13.sp, fontWeight = FontWeight.Bold)
@@ -1438,7 +1438,7 @@ fun AppControlScreen() {
                                     reloadApps()
                                     Toast.makeText(
                                         context,
-                                        res.getOrElse { it.message ?: "Restore failed" },
+                                        res.getOrElse { it.message ?: str.errRestoreFailed },
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -1521,7 +1521,7 @@ fun AppControlScreen() {
                                                     reloadApps()
                                                     Toast.makeText(
                                                         context,
-                                                        res.getOrElse { it.message ?: "Restore failed" },
+                                                        res.getOrElse { it.message ?: str.errRestoreFailed },
                                                         Toast.LENGTH_LONG
                                                     ).show()
                                                 }
@@ -1568,7 +1568,7 @@ fun AppControlScreen() {
                     copyText("Error", body)
                     errorDetailDialog = null
                 }) {
-                    Text(str.quickCopyPkg.replace("pkg", "Log"), color = TextMuted)
+                    Text(str.copyLogBtn, color = TextMuted)
                 }
             }
         )
