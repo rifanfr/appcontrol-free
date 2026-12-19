@@ -23,10 +23,15 @@ data class AppEntry(
     val isSystem: Boolean,
     val safetyLevel: SafetyLevel,
     val isEnabled: Boolean,
+    val isSuspended: Boolean,
+    val isDeepStandby: Boolean,
     val isFavorite: Boolean,
     val isNetworkBlocked: Boolean,
     val icon: Drawable?
 ) {
+    val isFrozen: Boolean
+        get() = !isEnabled || isSuspended || isDeepStandby
+
     fun formattedSize(): String {
         val mb = apkSizeBytes / (1024.0 * 1024.0)
         return if (mb >= 1.0) {
@@ -86,6 +91,23 @@ class AppRepository(
         }
         prefs.edit().putStringSet("favorites", set).apply()
         return nowFav
+    }
+
+    private fun getDeepStandbyPackages(): Set<String> {
+        return prefs.getStringSet("deep_standby_pkgs", emptySet()) ?: emptySet()
+    }
+
+    private fun addDeepStandby(packageName: String) {
+        val set = getDeepStandbyPackages().toMutableSet()
+        set.add(packageName)
+        prefs.edit().putStringSet("deep_standby_pkgs", set).apply()
+    }
+
+    private fun removeDeepStandby(packageName: String) {
+        val set = getDeepStandbyPackages().toMutableSet()
+        if (set.remove(packageName)) {
+            prefs.edit().putStringSet("deep_standby_pkgs", set).apply()
+        }
     }
 
     fun getRecycleBin(): List<DeletedAppRecord> {
@@ -155,6 +177,7 @@ class AppRepository(
 
     suspend fun loadApps(includeSystem: Boolean): List<AppEntry> {
         val favorites = getFavoritePackages()
+        val standbyPkgs = getDeepStandbyPackages()
         val blockedUids = fetchNetworkBlockedUids()
         val flags = PackageManager.MATCH_DISABLED_COMPONENTS or PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
         val installed = pm.getInstalledApplications(flags)
@@ -178,6 +201,8 @@ class AppRepository(
 
             val splitCount = (info.splitPublicSourceDirs ?: info.splitSourceDirs)?.size ?: 0
             val safety = PackageSafety.classify(info.packageName, isSystem)
+            val isSuspended = (info.flags and ApplicationInfo.FLAG_SUSPENDED) != 0
+            val isStandby = standbyPkgs.contains(info.packageName)
 
             AppEntry(
                 label = try { info.loadLabel(pm).toString() } catch (_: Exception) { info.packageName },
@@ -191,6 +216,8 @@ class AppRepository(
                 isSystem = isSystem,
                 safetyLevel = safety,
                 isEnabled = info.enabled,
+                isSuspended = isSuspended,
+                isDeepStandby = isStandby,
                 isFavorite = favorites.contains(info.packageName),
                 isNetworkBlocked = blockedUids.contains(info.uid),
                 icon = try { info.loadIcon(pm) } catch (_: Exception) { null }
@@ -198,30 +225,79 @@ class AppRepository(
         }
     }
 
-    suspend fun enableApp(pkg: String): Result<String> {
-        return adb.shell("pm enable $pkg").mapCatching { out ->
-            if (out.contains("Exception", ignoreCase = true) ||
-                out.contains("Error", ignoreCase = true) ||
-                out.contains("Failure", ignoreCase = true)
-            ) {
-                throw RuntimeException(out)
-            }
-            out.ifBlank { "Enabled $pkg" }
-        }
+    private fun hasAdbError(out: String): Boolean {
+        return out.contains("SecurityException", ignoreCase = true) ||
+            out.contains("Exception", ignoreCase = true) ||
+            out.contains("Error", ignoreCase = true) ||
+            out.contains("Failure", ignoreCase = true) ||
+            out.contains("Unknown command", ignoreCase = true) ||
+            out.contains("cannot change", ignoreCase = true)
     }
 
-    suspend fun disableApp(pkg: String): Result<String> {
-        return adb.shell("pm disable-user --user 0 $pkg").mapCatching { out ->
-            if (out.contains("SecurityException", ignoreCase = true) ||
-                out.contains("Exception", ignoreCase = true) ||
-                out.contains("Error", ignoreCase = true) ||
-                out.contains("Failure", ignoreCase = true) ||
-                out.contains("cannot change component state", ignoreCase = true)
-            ) {
-                throw RuntimeException("HyperOS/Android menolak disable untuk $pkg (pakai Uninstall di tab Sistem atau Block Network).\n$out")
+    suspend fun enableApp(app: AppEntry): Result<String> {
+        val pkg = app.packageName
+        if (!app.isEnabled) {
+            val res = adb.shell("pm enable $pkg")
+            if (res.isFailure) return res
+            val out = res.getOrNull().orEmpty()
+            if (hasAdbError(out)) {
+                return Result.failure(RuntimeException(out))
             }
-            out.ifBlank { "Disabled $pkg" }
         }
+        if (app.isSuspended) {
+            val unRes = adb.shell("pm unsuspend --user 0 $pkg")
+            if (unRes.isFailure) return unRes
+            val out = unRes.getOrNull().orEmpty()
+            if (hasAdbError(out)) {
+                return Result.failure(RuntimeException(out))
+            }
+        }
+        if (app.isSuspended || app.isDeepStandby) {
+            val restoreCmd = buildString {
+                append("am set-inactive $pkg false; ")
+                append("appops set $pkg RUN_ANY_IN_BACKGROUND allow; ")
+                append("appops set $pkg RUN_IN_BACKGROUND allow")
+                if (app.isDeepStandby) {
+                    append("; cmd netpolicy remove restrict-background-blacklist ${app.uid}")
+                }
+            }
+            adb.shell(restoreCmd)
+            removeDeepStandby(pkg)
+        }
+        return Result.success("Aktif kembali: ${app.label}")
+    }
+
+    suspend fun disableApp(app: AppEntry): Result<String> {
+        val pkg = app.packageName
+        // Tier 1: Standard pm disable-user --user 0
+        val disableRes = adb.shell("pm disable-user --user 0 $pkg")
+        if (disableRes.isFailure) return disableRes
+        val out = disableRes.getOrNull().orEmpty()
+        if (!hasAdbError(out)) {
+            adb.shell("am force-stop $pkg")
+            removeDeepStandby(pkg)
+            return Result.success("Beku (Disable): ${app.label}")
+        }
+
+        // Tier 2: HyperOS/OEM blocked disable-user -> Auto-fallback to pm suspend + force-stop
+        val suspendRes = adb.shell("pm suspend --user 0 $pkg")
+        val suspendOut = suspendRes.getOrNull().orEmpty()
+        val suspendOk = suspendRes.isSuccess &&
+            !hasAdbError(suspendOut) &&
+            (suspendOut.contains("true", ignoreCase = true) || suspendOut.isBlank())
+
+        if (suspendOk) {
+            adb.shell("am force-stop $pkg; am set-inactive $pkg true; appops set $pkg RUN_ANY_IN_BACKGROUND ignore")
+            removeDeepStandby(pkg)
+            return Result.success("Bypass HyperOS (Suspend): ${app.label} dibekukan!")
+        }
+
+        // Tier 3: Both disable & suspend blocked -> Brevent-style Deep Standby (Force-Stop + Inactive + AppOps + NetPolicy)
+        val standbyCmd = "am force-stop $pkg; am set-inactive $pkg true; appops set $pkg RUN_ANY_IN_BACKGROUND ignore; appops set $pkg RUN_IN_BACKGROUND ignore; cmd netpolicy add restrict-background-blacklist ${app.uid}"
+        val standbyRes = adb.shell(standbyCmd)
+        if (standbyRes.isFailure) return standbyRes
+        addDeepStandby(pkg)
+        return Result.success("Bypass HyperOS (Standby Brevent): ${app.label} dibekukan!")
     }
 
     suspend fun uninstallApp(app: AppEntry, keepData: Boolean = false): Result<String> {
@@ -237,6 +313,7 @@ class AppRepository(
             if (!out.contains("Success", ignoreCase = true) && out.isNotBlank()) {
                 throw RuntimeException(out)
             }
+            removeDeepStandby(app.packageName)
             recordDeletedApp(app)
             "Uninstalled ${app.packageName}"
         }
@@ -246,9 +323,7 @@ class AppRepository(
         return adb.shell("cmd package install-existing $pkg").mapCatching { out ->
             if (out.contains("not installed", ignoreCase = true) ||
                 out.contains("doesn't exist", ignoreCase = true) ||
-                out.contains("Exception", ignoreCase = true) ||
-                out.contains("Error", ignoreCase = true) ||
-                out.contains("Failure", ignoreCase = true)
+                hasAdbError(out)
             ) {
                 throw RuntimeException(out)
             }
@@ -264,7 +339,7 @@ class AppRepository(
             "cmd netpolicy remove restrict-background-blacklist $uid"
         }
         val bgOp = if (block) "ignore" else "allow"
-        return adb.shell("$netCmd && appops set $pkg RUN_ANY_IN_BACKGROUND $bgOp").mapCatching {
+        return adb.shell("$netCmd; appops set $pkg RUN_ANY_IN_BACKGROUND $bgOp").mapCatching {
             if (block) "Blocked background data ($pkg)" else "Unblocked network ($pkg)"
         }
     }

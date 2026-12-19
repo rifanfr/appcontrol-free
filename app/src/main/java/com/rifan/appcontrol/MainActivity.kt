@@ -202,8 +202,8 @@ fun AppControlScreen() {
                 app.label.contains(searchQuery, ignoreCase = true) ||
                 app.packageName.contains(searchQuery, ignoreCase = true)
             val matchTab = when (filterTab) {
-                1 -> app.isEnabled
-                2 -> !app.isEnabled
+                1 -> !app.isFrozen
+                2 -> app.isFrozen
                 3 -> app.isFavorite
                 else -> true
             }
@@ -216,7 +216,7 @@ fun AppControlScreen() {
         }
     }
 
-    val disabledCount = remember(apps) { apps.count { !it.isEnabled } }
+    val disabledCount = remember(apps) { apps.count { it.isFrozen } }
 
     fun toggleLanguage() {
         val next = if (lang == AppLang.ID) AppLang.EN else AppLang.ID
@@ -370,6 +370,7 @@ fun AppControlScreen() {
         scope.launch {
             var ok = 0
             var fail = 0
+            var lastSuccess = ""
             var lastError = ""
             val errorLines = mutableListOf<String>()
             targets.forEachIndexed { idx, app ->
@@ -381,6 +382,7 @@ fun AppControlScreen() {
                 }
                 if (res.isSuccess) {
                     ok++
+                    lastSuccess = res.getOrNull().orEmpty()
                 } else {
                     fail++
                     val msg = res.exceptionOrNull()?.message ?: "Error"
@@ -393,10 +395,10 @@ fun AppControlScreen() {
             selectedPackages = emptySet()
             isConnected = adbClient.isConnected
             reloadApps()
-            val summary = if (fail == 0) {
-                str.toastBatchOk(actionName, ok)
-            } else {
-                str.toastBatchPartial(actionName, ok, fail, lastError.take(120))
+            val summary = when {
+                fail == 0 && targets.size == 1 && lastSuccess.isNotBlank() -> lastSuccess
+                fail == 0 -> str.toastBatchOk(actionName, ok)
+                else -> str.toastBatchPartial(actionName, ok, fail, lastError.take(120))
             }
             Toast.makeText(context, summary, Toast.LENGTH_LONG).show()
             if (errorLines.isNotEmpty()) {
@@ -466,7 +468,7 @@ fun AppControlScreen() {
                             bg = IceBlueDim,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (requireAdbOrWarn()) runBatchAction(picked, str.actDisable) { repo.disableApp(it.packageName) }
+                            if (requireAdbOrWarn()) runBatchAction(picked, str.actDisable) { repo.disableApp(it) }
                         }
                         BatchActionButton(
                             label = str.batchEnable,
@@ -474,7 +476,7 @@ fun AppControlScreen() {
                             bg = EmeraldDim,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (requireAdbOrWarn()) runBatchAction(picked, str.actEnable) { repo.enableApp(it.packageName) }
+                            if (requireAdbOrWarn()) runBatchAction(picked, str.actEnable) { repo.enableApp(it) }
                         }
                         BatchActionButton(
                             label = str.batchBackup,
@@ -1074,10 +1076,16 @@ fun AppControlScreen() {
                         color = if (app.isSystem) Amber else TextMuted,
                         bg = if (app.isSystem) AmberDim else BgDark
                     )
+                    val stateLabel = when {
+                        !app.isEnabled -> str.badgeDisabled
+                        app.isSuspended -> str.badgeSuspended
+                        app.isDeepStandby -> str.badgeStandby
+                        else -> str.badgeEnabled
+                    }
                     MetaBadge(
-                        text = if (app.isEnabled) str.badgeEnabled else str.badgeDisabled,
-                        color = if (app.isEnabled) Emerald else IceBlue,
-                        bg = if (app.isEnabled) EmeraldDim else IceBlueDim
+                        text = stateLabel,
+                        color = if (!app.isFrozen) Emerald else IceBlue,
+                        bg = if (!app.isFrozen) EmeraldDim else IceBlueDim
                     )
                     when (app.safetyLevel) {
                         SafetyLevel.CRITICAL -> MetaBadge(str.badgeCriticalLock, DangerRed, DangerDim)
@@ -1173,11 +1181,11 @@ fun AppControlScreen() {
                     icon = Icons.Rounded.CheckCircleOutline,
                     label = str.actionEnable,
                     tint = Emerald,
-                    enabled = !app.isEnabled
+                    enabled = app.isFrozen
                 ) {
                     if (requireAdbOrWarn()) {
                         activeDetailApp = null
-                        runBatchAction(listOf(app), str.actEnable) { repo.enableApp(it.packageName) }
+                        runBatchAction(listOf(app), str.actEnable) { repo.enableApp(it) }
                     }
                 }
 
@@ -1185,11 +1193,11 @@ fun AppControlScreen() {
                     icon = Icons.Rounded.AcUnit,
                     label = str.actionDisable,
                     tint = IceBlue,
-                    enabled = app.isEnabled
+                    enabled = !app.isFrozen
                 ) {
                     if (requireAdbOrWarn()) {
                         activeDetailApp = null
-                        runBatchAction(listOf(app), str.actDisable) { repo.disableApp(it.packageName) }
+                        runBatchAction(listOf(app), str.actDisable) { repo.disableApp(it) }
                     }
                 }
 
@@ -1591,7 +1599,7 @@ private fun AppListCard(
 ) {
     val edgeColor = when {
         app.safetyLevel == SafetyLevel.CRITICAL -> DangerRed
-        !app.isEnabled -> IceBlue
+        app.isFrozen -> IceBlue
         app.isSystem -> Amber
         else -> Emerald
     }
@@ -1652,7 +1660,7 @@ private fun AppListCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = app.label,
-                        color = if (app.isEnabled) TextPrimary else IceBlue,
+                        color = if (!app.isFrozen) TextPrimary else IceBlue,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1691,6 +1699,8 @@ private fun AppListCard(
                 )
                 when {
                     !app.isEnabled -> Text(str.frozenTag, color = IceBlue, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    app.isSuspended -> Text(str.suspendTag, color = IceBlue, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    app.isDeepStandby -> Text(str.standbyTag, color = IceBlue, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                     app.safetyLevel == SafetyLevel.CRITICAL -> Text(str.lockedTag, color = DangerRed, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                     app.safetyLevel == SafetyLevel.SAFE -> Text(str.safeTag, color = Emerald, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }
